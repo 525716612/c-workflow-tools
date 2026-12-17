@@ -3,7 +3,7 @@
   "displayName": "C Workflow Tools",
   "description": "（个人自用）C/C++ 工程与 Git 工作流定制工具：C 宏块快捷选中、全局符号搜索、Git 任意两节点 difftool 对比、打包两节点间差异文件（修改前/修改后）.",
   "publisher": "cxy",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -233,17 +233,17 @@
         },
         "c-workflow-tools.aiReview.maxFiles": {
           "type": "number",
-          "default": 8,
+          "default": 16,
           "markdownDescription": "单次审查最多送审的文件数（按改动行数从大到小占用预算）。"
         },
         "c-workflow-tools.aiReview.maxDiffKb": {
           "type": "number",
-          "default": 60,
-          "markdownDescription": "单次审查 diff 体积上限（KB）。"
+          "default": 150,
+          "markdownDescription": "单次审查 diff 体积上限（KB）。提示词过大会稀释模型注意力，遇到漏报/超时可调回。"
         },
         "c-workflow-tools.aiReview.maxFileLines": {
           "type": "number",
-          "default": 400,
+          "default": 800,
           "markdownDescription": "单个文件 diff 超过该行数会被截断（截断处会标注）。"
         },
         "c-workflow-tools.aiReview.minLines": {

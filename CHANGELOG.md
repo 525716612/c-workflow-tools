@@ -2,6 +2,12 @@
 
 All notable changes to the "c-workflow-tools" extension will be documented in this file.
 
+## [0.1.16] - 2026-12-17
+
+### Changed
+
+- 调整：**单次审查覆盖面上调**（用户反馈审查范围太小，大改动被裁剪）：单次送审文件数 8 → **16**，diff 体积上限 60 → **150KB**，单文件 diff 截断阈值 400 → **800 行**。仍可在设置里自定义；提示词过大若出现漏报/超时，把 `maxDiffKb` 调回小值即可
+
 ## [0.1.15] - 2026-12-17
 
 ### Added
