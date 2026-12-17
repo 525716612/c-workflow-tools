@@ -79,6 +79,8 @@ export interface BackendInfo {
     /** 展示用说明 */
     detail: string;
     available: boolean;
+    /** 可用但有隐患时的提示（如 WSL 命中 Windows 侧 CLI，登录态/配置读不到）；状态面板展示 */
+    warning?: string;
 }
 
 /** 在 PATH 中查找可执行文件（不依赖 shell，兼容 Windows 的 .cmd/.exe） */
@@ -151,16 +153,29 @@ export function resolveBackend(cfg: ReviewConfig): BackendInfo {
                 + `请设置 c-workflow-tools.aiReview.cliPath 为 ${cliPath}.cmd`,
         };
     }
-    if (process.platform !== 'win32' && isWindowsMount(cliPath) && !isNodeAvailable()) {
-        // 典型情况：WSL 里经 interop PATH 找到了 Windows 侧 npm 的 bash shim，
-        // 而 WSL 内没装 node，sh 执行 shim 里的 `exec node` 必然报「127: node: not found」
+    if (process.platform !== 'win32' && isWindowsMount(cliPath)) {
+        // 典型情况：WSL 里经 interop PATH 找到的是 Windows 侧 npm 的 bash shim。
+        // WSL 内没装 node 时 shim 必然报「127: node: not found」，直接拦下；
+        // 有 node 时 shim "能跑"，但其登录态/配置存在 Windows 用户目录，WSL 内读不到，
+        // 真正调用大概率失败 —— 不拦截（保持 0.1.14 起的可用性），但带警告让用户能看到根因。
+        const hint = '请在 WSL 内原生安装：npm i -g @tencent-ai/codebuddy-code；'
+            + '若安装后 which codebuddy 仍指向 /mnt/...，说明 WSL 的 npm 全局目录被配置到了'
+            + ' Windows 侧（npm config get prefix 检查），改回 Linux 目录后重装';
+        if (!isNodeAvailable()) {
+            return {
+                cliPath: '',
+                available: false,
+                detail: `WSL 内没有 node：找到的是 Windows 侧的 ${path.basename(cliPath)}`
+                    + '（/mnt/... 下的 bash shim，执行依赖 WSL 内的 node）。' + hint
+                    + '，或改在 Windows 环境下审查。',
+            };
+        }
         return {
-            cliPath: '',
-            available: false,
-            detail: `WSL 内没有 node：找到的是 Windows 侧的 ${path.basename(cliPath)}`
-                + '（/mnt/... 下的 bash shim，执行依赖 WSL 内的 node）。'
-                + '请在 WSL 内安装 Node.js 并执行 npm i -g @tencent-ai/codebuddy-code，'
-                + '或改在 Windows 环境下审查。',
+            cliPath,
+            available: true,
+            detail: cliPath,
+            warning: `找到的是 Windows 侧 CLI（${cliPath}）：其登录态/配置存在 Windows 用户目录，`
+                + 'WSL 内读不到，审查大概率失败。' + hint,
         };
     }
     return { cliPath, available: true, detail: cliPath };

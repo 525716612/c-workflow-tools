@@ -2,6 +2,12 @@
 
 All notable changes to the "c-workflow-tools" extension will be documented in this file.
 
+## [0.1.18] - 2026-12-17
+
+### Fixed
+
+- 改进：**WSL 下命中 Windows 侧 CLI 时显式警告**。实测案例：WSL 内 `npm i -g` 后 `which codebuddy` 仍指向 `/mnt/c/...`（npm 全局目录被配置到了 Windows 侧），shim 靠 WSL 的 node "能跑" `--version`，但其登录态/配置存在 Windows 用户目录，真正审查必失败——此前这种状态静默放行，用户无从得知根因。现「AI 审查状态」面板直接显示 ⚠ 警告与修复指引（WSL 内原生安装；若安装后仍指向 /mnt/...，用 `npm config get prefix` 检查全局目录是否被指到了 Windows 侧，改回 Linux 目录后重装）。可用性不变（有 node 时仍尝试放行，不拦截）
+
 ## [0.1.17] - 2026-12-17
 
 ### Changed

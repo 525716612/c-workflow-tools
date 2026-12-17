@@ -68,6 +68,8 @@ export interface GateResult {
     reason: string;
     /** 找到的 codebuddy CLI 路径 */
     cliPath: string;
+    /** 后端可用但有隐患时的提示（如 WSL 命中 Windows 侧 CLI），状态面板展示 */
+    warning: string;
     repos: string[];
     cfg: ReviewConfig;
 }
@@ -77,16 +79,16 @@ export function evaluateGate(context: vscode.ExtensionContext): GateResult {
     const cfg = readConfig(context);
     const repos = workspaceRepos();
     if (!vscode.workspace.getConfiguration('c-workflow-tools').get<boolean>('aiReview.enabled', true)) {
-        return { enabled: false, reason: '设置项 c-workflow-tools.aiReview.enabled 已关闭', cliPath: '', repos, cfg };
+        return { enabled: false, reason: '设置项 c-workflow-tools.aiReview.enabled 已关闭', cliPath: '', warning: '', repos, cfg };
     }
     if (repos.length === 0) {
-        return { enabled: false, reason: '当前工作区没有 git 仓库', cliPath: '', repos, cfg };
+        return { enabled: false, reason: '当前工作区没有 git 仓库', cliPath: '', warning: '', repos, cfg };
     }
     const backend = resolveBackend(cfg);
     if (!backend.available) {
-        return { enabled: false, reason: backend.detail, cliPath: '', repos, cfg };
+        return { enabled: false, reason: backend.detail, cliPath: '', warning: '', repos, cfg };
     }
-    return { enabled: true, reason: '', cliPath: backend.cliPath, repos, cfg };
+    return { enabled: true, reason: '', cliPath: backend.cliPath, warning: backend.warning ?? '', repos, cfg };
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +188,9 @@ export async function showAiReviewStatus(context: vscode.ExtensionContext): Prom
 
     lines.push(`启动条件：${gate.enabled ? '满足（审查功能已就绪）' : `不满足 — ${gate.reason}`}`);
     lines.push(`codebuddy CLI：${gate.cliPath || '未找到'}`);
+    if (gate.warning) {
+        lines.push(`   ⚠ ${gate.warning}`);
+    }
     if (gate.cfg.cliPath) {
         lines.push(`   （按设置指定：${gate.cfg.cliPath}）`);
     }
