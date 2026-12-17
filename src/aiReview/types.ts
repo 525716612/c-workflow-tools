@@ -90,8 +90,11 @@ export function defaultConfig(): ReviewConfig {
         cliArgs: ['--disallowedTools', 'Bash,Write,Edit,Read,Glob,Grep,WebFetch,WebSearch'],
         model: 'deepseek-v4.1-flash',
         timeoutSec: 600,
-        maxFiles: 16,
-        maxDiffKb: 150,
+        // 上限按「一个典型新功能」的预估大小 × 安全余量设定：
+        // 中档功能 ≈ 15 个文件 / 1000 行 diff（patch 约 60KB）→ 文件 ×1.5 ≈ 20，
+        // 体积 ×2 ≈ 120KB；单文件截断按新文件全量入库（300~600 行）×1.5 ≈ 800 行
+        maxFiles: 20,
+        maxDiffKb: 120,
         maxFileLines: 800,
         minLines: 0,
         language: 'zh',
