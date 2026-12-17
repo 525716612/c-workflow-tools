@@ -3,6 +3,7 @@ import { collectStaged, collectWorking, collectCommit, collectMerge, collectReba
 import { loadRules, ensureRulesFile } from './rules';
 import { buildPrompt } from './prompt';
 import { resolveBackend, callCli } from './backend';
+import { buildCallContext } from './callContext';
 import {
     extractJson, normalize, countBySeverity, renderText, renderMarkdown, renderUnreviewedReport,
     writeArtifacts, buildRecord, readReviewedCommits, markReviewedCommits,
@@ -10,7 +11,7 @@ import {
 import type { ReportMeta } from './report';
 import { gitCommonDir, gitHead, gitParents, gitLastAction, isAncestor, commitLabel } from './gitRun';
 import { SEVERITY_ORDER } from './types';
-import type { CollectResult, ReviewConfig, ReviewOutcome, ReviewScope, ReviewStatus, Severity } from './types';
+import type { CollectResult, DiffEntry, ReviewConfig, ReviewOutcome, ReviewScope, ReviewStatus, Severity } from './types';
 
 /**
  * 审查引擎：收集改动 → 组提示词 → 调 codebuddy CLI → 解析 → 出报告/状态。
@@ -77,6 +78,20 @@ function emptyReason(scope: ReviewScope): string {
 }
 
 /**
+ * 生成视野外调用关系附录（配置关闭/搜索失败/无内容时返回空串，不阻塞审查）。
+ */
+async function safeCallContext(req: ReviewRequest, entries: DiffEntry[]): Promise<string> {
+    if (!req.cfg.callContext || entries.length === 0) {
+        return '';
+    }
+    try {
+        return await buildCallContext(req.repo, entries, req.cfg.language);
+    } catch {
+        return ''; // 附录只是参考，搜不出来就退回纯 diff 审查
+    }
+}
+
+/**
  * 只做「收集 + 组提示词」，不调用 AI（dry-run / 排障用）。
  * 返回的 reason 非空表示没什么可审的。
  */
@@ -95,6 +110,7 @@ export async function preparePrompt(
         rules,
         language: req.cfg.language,
         notes: collected.notes,
+        callContext: await safeCallContext(req, collected.entries),
     });
     return { prompt, collected, reason: '' };
 }
@@ -104,7 +120,11 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
     const { repo, scope, cfg } = req;
     const started = Date.now();
     const stateDir = path.join(await gitCommonDir(repo), 'ai-review');
-    const head = await gitHead(repo);
+    // 本次审查对应的提交：commit/merge 用 rev，rebase/sync 用 newHead；只有
+    // staged/working（改动还没提交）才取当前 HEAD。不能一律取当前 HEAD——
+    // 连续提交时审查按队列串行，轮到排队项时 HEAD 已指向更新的提交，
+    // 报告/快照文件名/状态记录里的提交哈希会张冠李戴（审的是 B，写出来的却是 C）。
+    const head = req.rev || req.newHead || await gitHead(repo);
     const repoName = path.basename(repo);
     // 提交标签（短 sha + 主题）：commit/merge 场景填充，弹窗/报告据此自证身份
     //（多次提交的审查结果完成顺序与提交顺序可能不一致，没有标签就分不清弹窗对应哪次）
@@ -164,6 +184,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
         rules,
         language: cfg.language,
         notes: collected.notes,
+        callContext: await safeCallContext(req, collected.entries),
     });
 
     let stdout = '';

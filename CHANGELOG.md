@@ -2,6 +2,33 @@
 
 All notable changes to the "c-workflow-tools" extension will be documented in this file.
 
+## [0.1.15] - 2026-12-17
+
+### Added
+
+- 新增：**AI 审查历史记录**。连续提交时结果弹窗一个个弹出、关闭后找不到报告的问题解决：命令面板「C Workflow: AI 审查历史记录」或侧边栏「Git 工作流」视图新入口，列出历次审查报告快照（状态图标 / 时间 / 提交 / 主题 / 结论），选中即打开对应报告。每次写快照同步登记元数据（`reports/index.jsonl`），快照被自动裁剪时索引同步压缩；旧版本产生的无索引快照从文件名兑底解析
+- 新增：**审查视野外调用关系附录**（设置 `c-workflow-tools.aiReview.callContext`，默认开）。审查提示词不再只有 diff：自动用 `git grep` 在工作区搜索「改动调用的外部函数定义」与「被改函数的调用方」附进提示词，模型能判断改动是否破坏调用方、调用的外部函数是什么行为；规模有上限（防提示词膨胀），搜索失败自动退回纯 diff 审查；CLI 排障入口加 `--no-call-context`
+
+### Fixed
+
+- 修复：**多次连续提交时，审查报告里的提交哈希张冠李戴**（审的是 B，报告写的却是 C）。根因：审查按队列串行，轮到排队项时 HEAD 已指向更新的提交，报告取的是「当前 HEAD」而非本次被审提交。现 commit/merge/rebase/sync 场景一律取触发时固定的目标提交，报告「提交：」行、快照文件名、状态记录、弹窗标签四处一致
+- 修复：WSL 里给未装 node 的环境装上 node 后，AI 审查仍报「请在 WSL 内安装 Node.js」，必须重载窗口才恢复。根因：node 探测结果被永久缓存，现只缓存成功结果，环境修复后下一次审查即自动探测恢复（顺带提交 0.1.14 遗留未入库的 WSL 启动闸门与 PATH 顺序调整改动）
+
+## [0.1.14] - 2026-10-13
+
+### Fixed
+
+- 修复：**在 WSL（Remote-WSL）里使用时，AI 审查报「codebuddy CLI 退出码 127：/mnt/c/.../npm/codebuddy: exec: node: not found」，审查没跑起来**。根因：WSL interop 会把 Windows 的 PATH 原样带进来，扩展经 `/mnt/c/.../npm` 找到的是 Windows 侧 npm 生成的 bash shim（执行需要 WSL 内有 node），而 WSL 里没装 node，sh 执行 shim 里的 `exec node` 必然「127: node: not found」。现：
+  - **启动闸门直接拦下**：解析到 `/mnt/<盘>/...` 下的 CLI 且当前环境没有 node 时判定后端不可用，状态面板 / 各审查命令 / Copilot 工具立即得到可操作提示（「请在 WSL 内安装 Node.js 并执行 npm i -g @tencent-ai/codebuddy-code，或改在 Windows 环境下审查」），不再跑到一半才报 127
+  - **PATH 查找顺序调整**：WSL 下原生目录（/usr/bin、nvm 等）优先，Windows 侧挂载目录（`/mnt/<盘>/...`）只作兜底 —— WSL 里原生安装了 codebuddy 时总是用原生的；WSL 内装有 node 时 shim 仍可用，行为不变
+  - 兜底：即便仍出现退出码 127 且 stderr 是 node not found，错误信息会追加同样的可操作提示
+
+## [0.1.13] - 2026-10-10
+
+### Fixed
+
+- 修复：「源代码管理」标题栏的「AI 审查并提交」按钮显示为整段纯文字（`C Workflow: AI 审查并提交（提交前审查暂存区）`），几乎占满整个标题栏。原因是命令未定义 `icon`，VS Code 对 `scm/title` 导航组的无图标命令会回退显示完整标题。现给命令加上 `$(sparkle)` 图标，标题栏渲染为图标按钮，完整说明改为悬浮提示
+
 ## [0.1.12] - 2026-10-09
 
 ### Fixed

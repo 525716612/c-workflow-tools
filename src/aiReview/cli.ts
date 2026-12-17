@@ -68,6 +68,7 @@ function parseArgs(argv: string[]): CliArgs {
             case '--lang': cfg.language = next() === 'en' ? 'en' : 'zh'; break;
             case '--rules': cfg.globalRulesFile = next(); break;
             case '--block-at': cfg.blockAt = (next() as ReviewConfig['blockAt']) ?? 'high'; break;
+            case '--no-call-context': cfg.callContext = false; break;
             case '--dry-run': args.dryRun = true; break;
             case '--json': args.json = true; break;
             case '--fail-on-block': args.failOnBlock = true; break;

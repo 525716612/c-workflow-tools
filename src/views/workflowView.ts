@@ -39,6 +39,13 @@ const ACTIONS: WorkflowAction[] = [
         command: 'c-workflow-tools.aiReviewStatus',
         icon: 'checklist',
     },
+    {
+        id: 'aiReviewHistory',
+        label: 'AI 审查历史记录',
+        description: '历次审查报告列表',
+        command: 'c-workflow-tools.aiReviewHistory',
+        icon: 'history',
+    },
 ];
 
 /** 视图树节点：点击执行绑定的命令 */

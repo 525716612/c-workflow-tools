@@ -395,7 +395,57 @@ export function writeArtifacts(stateDir: string, record: ReviewStatusRecord, rep
             );
             fs.writeFileSync(snapshot, report, 'utf8');
             reportPath = snapshot;
+            // 逐条登记快照元数据（历史列表用）：快照文件名里只有时间+提交哈希，
+            // 状态/问题数/提交主题都在 record 上，不记下来列表就只能显示文件名
+            try {
+                fs.appendFileSync(
+                    path.join(files.reportsDir, 'index.jsonl'),
+                    JSON.stringify({
+                        file: path.basename(snapshot),
+                        head: record.head,
+                        label: record.label ?? '',
+                        status: record.status,
+                        scope: record.scope,
+                        repo: record.repo,
+                        files: record.files,
+                        added: record.added,
+                        deleted: record.deleted,
+                        counts: record.counts ?? {},
+                        summary: (record.summary ?? '').slice(0, 160),
+                        detail: (record.detail ?? '').slice(0, 160),
+                    }) + '\n',
+                    'utf8'
+                );
+            } catch {
+                // 索引写不了不影响报告本身，列表端会从文件名兜底解析
+            }
             pruneReportSnapshots(files.reportsDir);
+            // 快照被裁剪后同步压缩索引：被删快照的条目不再保留（索引只增会无限膨胀）
+            try {
+                const indexPath = path.join(files.reportsDir, 'index.jsonl');
+                const raw = fs.readFileSync(indexPath, 'utf8');
+                const alive = new Set(
+                    fs.readdirSync(files.reportsDir).filter((n) => /^report-.*\.md$/.test(n))
+                );
+                const kept = raw.split(/\r?\n/).filter((line) => {
+                    if (!line.trim()) {
+                        return false;
+                    }
+                    try {
+                        const file = (JSON.parse(line) as { file?: string }).file;
+                        return file ? alive.has(file) : false;
+                    } catch {
+                        return false; // 坏行直接丢
+                    }
+                });
+                if (kept.length > 0) {
+                    fs.writeFileSync(indexPath, kept.join('\n') + '\n', 'utf8');
+                } else {
+                    fs.unlinkSync(indexPath); // 全部过期：连文件一起删，下次重新追加
+                }
+            } catch {
+                // 索引维护失败不影响报告本身（列表读取端按实际存在的文件兑底）
+            }
         } catch {
             // 快照写不了不影响其余产物
         }

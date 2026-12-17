@@ -9,6 +9,7 @@ import {
 } from './features/aiReviewSetup';
 import { reviewAndCommit } from './features/aiReviewCommit';
 import { reviewWorkingTree, AI_REVIEW_WORKING_COMMAND } from './features/aiReviewWorking';
+import { showAiReviewHistory, AI_REVIEW_HISTORY_COMMAND } from './features/aiReviewHistory';
 
 /**
  * 命令注册中心（可扩展点）。
@@ -57,6 +58,11 @@ export function registerCommands(context: vscode.ExtensionContext): void {
         // 清理旧的 Python 钩子环境（它仍在生效时会与插件重复审查）
         vscode.commands.registerCommand(AI_REVIEW_CLEAN_LEGACY_COMMAND, () => {
             cleanLegacyEnvironment();
+        }),
+
+        // 审查历史记录：历次审查报告快照列表，弹窗关闭后从这里找回
+        vscode.commands.registerCommand(AI_REVIEW_HISTORY_COMMAND, () => {
+            showAiReviewHistory();
         })
     );
 }

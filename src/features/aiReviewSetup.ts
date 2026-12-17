@@ -42,6 +42,7 @@ export function readConfig(context: vscode.ExtensionContext): ReviewConfig {
     cfg.maxFileLines = get('aiReview.maxFileLines', cfg.maxFileLines);
     cfg.minLines = get('aiReview.minLines', cfg.minLines);
     cfg.maxCommits = get('aiReview.maxCommits', cfg.maxCommits);
+    cfg.callContext = get('aiReview.callContext', cfg.callContext);
     cfg.language = get('aiReview.language', cfg.language) === 'en' ? 'en' : 'zh';
     cfg.blockAt = get<Severity>('aiReview.blockAt', cfg.blockAt);
     cfg.globalRulesFile = path.join(context.globalStorageUri.fsPath, 'review-rules.md');

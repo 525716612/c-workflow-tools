@@ -79,6 +79,8 @@ export interface ReviewConfig {
     maxCommits: number;
     /** 是否审查 AI 返回结果的原始文本（调试用，写入报告） */
     keepRaw: boolean;
+    /** 审查时附加视野外调用关系（工作区搜索被调函数定义/被改函数的调用方） */
+    callContext: boolean;
 }
 
 /** 默认配置 */
@@ -96,6 +98,7 @@ export function defaultConfig(): ReviewConfig {
         blockAt: 'high',
         maxCommits: 10,
         keepRaw: false,
+        callContext: true,
     };
 }
 

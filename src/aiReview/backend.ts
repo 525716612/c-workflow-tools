@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { killProcessTree } from '../utils/proc';
 import type { ReviewConfig } from './types';
 
@@ -42,6 +42,34 @@ function withSpawnableExt(full: string): string {
     return full;
 }
 
+/**
+ * WSL interop 会把 Windows 的 PATH 原样带进 WSL，Windows 盘符默认挂在 /mnt/<盘>/ 下
+ * （如 /mnt/c/Users/xxx/AppData/Roaming/npm）。从这些目录找到的 codebuddy 是 Windows 侧
+ * 的 npm bash shim，它执行时需要 WSL 内有 node —— 没装就必然「127: exec: node: not found」。
+ */
+const WIN_MOUNT_RE = /^\/mnt\/[a-zA-Z](\/|$)/;
+
+function isWindowsMount(p: string): boolean {
+    return WIN_MOUNT_RE.test(p.replace(/\\/g, '/'));
+}
+
+let nodeAvailable: boolean | undefined;
+
+/** 当前环境能否直接运行 node（WSL 未装 node 时为 false）；只缓存成功结果，
+ * 环境修复（如 WSL 装完 node）后下一次调用即可重新探测，无需重载窗口 */
+function isNodeAvailable(): boolean {
+    if (nodeAvailable === true) {
+        return true;
+    }
+    try {
+        const r = spawnSync('node', ['--version'], { timeout: 5000, windowsHide: true });
+        nodeAvailable = !r.error && r.status === 0;
+    } catch {
+        nodeAvailable = false;
+    }
+    return nodeAvailable;
+}
+
 /** 默认屏蔽的工具：提示词是自包含的，禁掉工具可避免交互式授权弹窗把审查卡死 */
 export const DEFAULT_DENY_TOOLS = 'Bash,Write,Edit,Read,Glob,Grep,WebFetch,WebSearch';
 
@@ -58,7 +86,15 @@ function lookupOnPath(name: string): string | undefined {
     if (path.isAbsolute(name) || name.includes('/') || name.includes('\\')) {
         return fs.existsSync(name) ? withSpawnableExt(path.resolve(name)) : undefined;
     }
-    const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    let dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    // WSL 下把 Windows 侧目录（/mnt/c/...）排到最后：里面只有依赖 WSL 内 node 的
+    // Windows shim，原生安装的 codebuddy / cbc 应当优先命中（找不到时才作兜底）。
+    if (process.platform !== 'win32') {
+        const mounted = dirs.filter(isWindowsMount);
+        if (mounted.length > 0) {
+            dirs = [...dirs.filter((d) => !isWindowsMount(d)), ...mounted];
+        }
+    }
     // Windows 先找能直接执行的 .exe/.cmd/.bat/.com：npm 全局安装会同时生成无扩展名的
     // bash shim（如 C:\Users\xxx\AppData\Roaming\npm\codebuddy），它只能由 git-bash 执行，
     // 直接 spawn 会 ENOENT。无扩展名只作最后兜底，且下面 resolveBackend 会再校验一次。
@@ -115,6 +151,18 @@ export function resolveBackend(cfg: ReviewConfig): BackendInfo {
                 + `请设置 c-workflow-tools.aiReview.cliPath 为 ${cliPath}.cmd`,
         };
     }
+    if (process.platform !== 'win32' && isWindowsMount(cliPath) && !isNodeAvailable()) {
+        // 典型情况：WSL 里经 interop PATH 找到了 Windows 侧 npm 的 bash shim，
+        // 而 WSL 内没装 node，sh 执行 shim 里的 `exec node` 必然报「127: node: not found」
+        return {
+            cliPath: '',
+            available: false,
+            detail: `WSL 内没有 node：找到的是 Windows 侧的 ${path.basename(cliPath)}`
+                + '（/mnt/... 下的 bash shim，执行依赖 WSL 内的 node）。'
+                + '请在 WSL 内安装 Node.js 并执行 npm i -g @tencent-ai/codebuddy-code，'
+                + '或改在 Windows 环境下审查。',
+        };
+    }
     return { cliPath, available: true, detail: cliPath };
 }
 
@@ -127,6 +175,15 @@ function wrapWindowsShim(command: string, args: string[]): { command: string; ar
         return { command: process.env.COMSPEC ?? 'cmd.exe', args: ['/c', command, ...args] };
     }
     return { command, args };
+}
+
+/** 退出码 127 = shell「命令未找到」；典型是 WSL 里跑了 Windows shim 却没有 node，补一条可操作的提示 */
+function exit127Hint(stderr: string): string {
+    if (process.platform === 'win32' || !(stderr.includes('node') && stderr.includes('not found'))) {
+        return '';
+    }
+    return '（127 = shell 未找到命令：当前环境缺少 node。若是 WSL，Windows 侧的 codebuddy shim'
+        + '无法直接运行，需在 WSL 内安装 Node.js 并执行 npm i -g @tencent-ai/codebuddy-code）';
 }
 
 export interface CliCallResult {
@@ -195,7 +252,7 @@ export function callCli(cliPath: string, prompt: string, cfg: ReviewConfig): Pro
                 }
                 reject(new Error(code === 0
                     ? 'codebuddy CLI 没有返回任何内容'
-                    : `codebuddy CLI 退出码 ${code}：${tail || '无错误输出'}`));
+                    : `codebuddy CLI 退出码 ${code}：${tail || '无错误输出'}${exit127Hint(stderr)}`));
             });
         });
 

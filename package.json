@@ -3,7 +3,7 @@
   "displayName": "C Workflow Tools",
   "description": "（个人自用）C/C++ 工程与 Git 工作流定制工具：C 宏块快捷选中、全局符号搜索、Git 任意两节点 difftool 对比、打包两节点间差异文件（修改前/修改后）.",
   "publisher": "cxy",
-  "version": "0.1.12",
+  "version": "0.1.15",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -43,7 +43,8 @@
     "onCommand:c-workflow-tools.aiReviewCommit",
     "onCommand:c-workflow-tools.aiReviewWorking",
     "onCommand:c-workflow-tools.aiReviewStatus",
-    "onCommand:c-workflow-tools.aiReviewCleanLegacy"
+    "onCommand:c-workflow-tools.aiReviewCleanLegacy",
+    "onCommand:c-workflow-tools.aiReviewHistory"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -71,7 +72,8 @@
       {
         "command": "c-workflow-tools.aiReviewCommit",
         "title": "C Workflow: AI 审查并提交（提交前审查暂存区）",
-        "category": "C Workflow"
+        "category": "C Workflow",
+        "icon": "$(sparkle)"
       },
       {
         "command": "c-workflow-tools.aiReviewWorking",
@@ -86,6 +88,11 @@
       {
         "command": "c-workflow-tools.aiReviewCleanLegacy",
         "title": "C Workflow: 清理旧的 AI 审查钩子环境",
+        "category": "C Workflow"
+      },
+      {
+        "command": "c-workflow-tools.aiReviewHistory",
+        "title": "C Workflow: AI 审查历史记录（历次报告列表）",
         "category": "C Workflow"
       }
     ],
@@ -248,6 +255,11 @@
           "type": "number",
           "default": 10,
           "markdownDescription": "变基/同步/合并一次最多审查的提交数（超出只审最近的若干个）。"
+        },
+        "c-workflow-tools.aiReview.callContext": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "审查时附加**视野外调用关系**：用 `git grep` 在工作区搜索改动中调用的函数定义、被改函数的调用方，附进提示词扩大模型视野（规模有上限，搜索失败自动退回纯 diff 审查）。"
         },
         "c-workflow-tools.aiReview.language": {
           "type": "string",

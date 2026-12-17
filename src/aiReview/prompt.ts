@@ -66,6 +66,8 @@ export interface PromptInput {
     /** 额外的范围说明（可选，覆盖默认文案） */
     context?: string;
     notes?: string[];
+    /** 视野外调用关系附录（可选，来自工作区文本搜索） */
+    callContext?: string;
 }
 
 /** 构建提示词 */
@@ -90,6 +92,10 @@ export function buildPrompt(input: PromptInput): string {
     if (input.notes && input.notes.length > 0) {
         parts.push((zh ? '【本次收集说明】\n' : '[Collection notes]\n')
             + input.notes.map((n) => `- ${n}`).join('\n') + '\n\n');
+    }
+    // 附录放 diff 之前：模型先建立“改动的函数被谁调用/调用的外部函数是什么行为”的认知再读 diff
+    if (input.callContext) {
+        parts.push(input.callContext + '\n\n');
     }
     parts.push(zh
         ? `【本次改动概览】共 ${entries.length} 个文件，+${totalAdd} -${totalDel} 行\n\n`
