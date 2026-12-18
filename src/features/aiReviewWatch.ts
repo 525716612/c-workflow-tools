@@ -134,13 +134,19 @@ export function registerAiReviewWatch(context: vscode.ExtensionContext): void {
                         + `${SCOPE_TEXT[scope] ?? scope}改动…`,
                     cancellable: false,
                 },
-                () => runReview({
+                (progress) => runReview({
                     repo,
                     scope,
                     rev: change.rev,
                     oldHead: from,
                     newHead: to,
                     cfg: gate.cfg,
+                    // 同步/合并带入多个提交时逐提交审查：进度里显示当前第几个、审的是哪个提交
+                    onProgress: (current, total, label) => {
+                        progress.report({
+                            message: total > 1 ? `(${current}/${total}) ${label}` : label,
+                        });
+                    },
                 })
             );
             log(`AI 审查：${path.basename(repo)} ${outcome.record.status_text}（${outcome.message}）`);

@@ -3,7 +3,7 @@
   "displayName": "C Workflow Tools",
   "description": "（个人自用）C/C++ 工程与 Git 工作流定制工具：C 宏块快捷选中、全局符号搜索、Git 任意两节点 difftool 对比、打包两节点间差异文件（修改前/修改后）.",
   "publisher": "cxy",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -197,7 +197,7 @@
         "c-workflow-tools.aiReview.reviewMerge": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "合并提交：只审查人工解冲突的文件（与两个父提交都不同的文件）。无冲突的合并不调用 AI。"
+          "markdownDescription": "合并提交：人工解冲突的文件 + 本次合并带入本分支的未审提交（**按提交分别审查**，全部结束后汇总成一份报告、一次弹窗）。无冲突且无新带入提交的合并不调用 AI。"
         },
         "c-workflow-tools.aiReview.reviewRebase": {
           "type": "boolean",
@@ -207,7 +207,7 @@
         "c-workflow-tools.aiReview.reviewSync": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "同步：合并/拉取带入本分支的提交（本分支上首次出现的代码）也会审查。"
+          "markdownDescription": "同步：合并/拉取带入本分支的提交（本分支上首次出现的代码）也会审查。一次带入多个提交时**按提交分别审查**（每个提交各自享有文件数/diff 体积预算，不再拼在一起超限），全部审查结束后**汇总成一份报告、一次弹窗**。"
         },
         "c-workflow-tools.aiReview.blockAt": {
           "type": "string",
@@ -254,7 +254,7 @@
         "c-workflow-tools.aiReview.maxCommits": {
           "type": "number",
           "default": 10,
-          "markdownDescription": "变基/同步/合并一次最多审查的提交数（超出只审最近的若干个）。"
+          "markdownDescription": "变基/同步/合并一次最多审查的提交数（超出只审最近的若干个）。同步/合并按提交分别审查，每个提交单独受 maxFiles/maxDiffKb 约束。"
         },
         "c-workflow-tools.aiReview.callContext": {
           "type": "boolean",

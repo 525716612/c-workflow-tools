@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { collectStaged, collectWorking, collectCommit, collectMerge, collectRebase, collectSync } from './diff';
+import { collectStaged, collectWorking, collectCommit, collectRebase, collectDiff, mergeResolvedFiles, mergeIncomingCommits, listSyncCommits } from './diff';
 import { loadRules, ensureRulesFile } from './rules';
 import { buildPrompt } from './prompt';
 import { resolveBackend, callCli } from './backend';
@@ -7,11 +7,12 @@ import { buildCallContext } from './callContext';
 import {
     extractJson, normalize, countBySeverity, renderText, renderMarkdown, renderUnreviewedReport,
     writeArtifacts, buildRecord, readReviewedCommits, markReviewedCommits,
+    renderCommitsMarkdown, renderCommitsText,
 } from './report';
-import type { ReportMeta } from './report';
-import { gitCommonDir, gitHead, gitParents, gitLastAction, isAncestor, commitLabel } from './gitRun';
+import type { ReportMeta, CommitReviewSection } from './report';
+import { gitCommonDir, gitHead, gitParents, gitLastAction, isAncestor, commitLabel, runGitQuiet } from './gitRun';
 import { SEVERITY_ORDER } from './types';
-import type { CollectResult, DiffEntry, ReviewConfig, ReviewOutcome, ReviewScope, ReviewStatus, Severity } from './types';
+import type { CollectResult, DiffEntry, Finding, ReviewConfig, ReviewOutcome, ReviewResult, ReviewScope, ReviewStatus, Severity } from './types';
 
 /**
  * 审查引擎：收集改动 → 组提示词 → 调 codebuddy CLI → 解析 → 出报告/状态。
@@ -30,14 +31,15 @@ export interface ReviewRequest {
     oldHead?: string;
     newHead?: string;
     cfg: ReviewConfig;
+    /** 多提交审查（同步/合并）时每开始一项回调一次，供 IDE 更新进度（引擎不依赖 vscode） */
+    onProgress?: (current: number, total: number, label: string) => void;
 }
 
 /**
- * 按范围收集待审查内容
- *
- * @param reviewed 本插件已审过的提交（合并/同步场景据此去重，避免把审过的提交再审一遍）
+ * 按范围收集待审查内容（单节场景：staged/working/commit/rebase）。
+ * 同步/合并会把多个提交拆成多节（见 buildMultiPlans），不走这里。
  */
-async function collectFor(req: ReviewRequest, reviewed: Set<string> = new Set()): Promise<CollectResult> {
+async function collectFor(req: ReviewRequest): Promise<CollectResult> {
     const { repo, cfg, scope } = req;
     if (scope === 'staged') {
         return collectStaged(repo, cfg);
@@ -48,13 +50,10 @@ async function collectFor(req: ReviewRequest, reviewed: Set<string> = new Set())
     if (scope === 'commit') {
         return req.rev ? collectCommit(repo, req.rev, cfg) : emptyCollect();
     }
-    if (scope === 'merge') {
-        return req.rev ? collectMerge(repo, req.rev, cfg, reviewed) : emptyCollect();
-    }
     if (scope === 'rebase') {
         return req.oldHead && req.newHead ? collectRebase(repo, req.oldHead, req.newHead, cfg) : emptyCollect();
     }
-    return req.oldHead && req.newHead ? collectSync(repo, req.oldHead, req.newHead, cfg, reviewed) : emptyCollect();
+    return emptyCollect();
 }
 
 function emptyCollect(): CollectResult {
@@ -94,12 +93,55 @@ async function safeCallContext(req: ReviewRequest, entries: DiffEntry[]): Promis
 /**
  * 只做「收集 + 组提示词」，不调用 AI（dry-run / 排障用）。
  * 返回的 reason 非空表示没什么可审的。
+ * 同步/合并场景真实运行是「每个提交一次独立调用」，预览也按提交分别拼接各自的提示词。
  */
 export async function preparePrompt(
     req: ReviewRequest,
     reviewed: Set<string> = new Set()
 ): Promise<{ prompt: string; collected: CollectResult; reason: string }> {
-    const collected = await collectFor(req, reviewed);
+    const multi = await buildMultiPlans(req, reviewed);
+    if (multi) {
+        if (multi.plans.length === 0) {
+            const collected: CollectResult = {
+                entries: [], skipped: [], notes: multi.notes, added: 0, deleted: 0,
+            };
+            return { prompt: '', collected, reason: multi.emptyReasonText };
+        }
+        const rules = loadRules(req.repo, req.cfg.globalRulesFile);
+        const collected = emptyCollect();
+        const prompts: string[] = [];
+        for (let i = 0; i < multi.plans.length; i++) {
+            const plan = multi.plans[i];
+            const sub = await plan.collect();
+            collected.entries.push(...sub.entries);
+            collected.skipped.push(...sub.skipped);
+            collected.notes.push(...sub.notes);
+            collected.added += sub.added;
+            collected.deleted += sub.deleted;
+            if (sub.entries.length === 0) {
+                continue;
+            }
+            if (req.cfg.minLines > 0 && sub.added + sub.deleted < req.cfg.minLines) {
+                continue;
+            }
+            const prompt = buildPrompt({
+                entries: sub.entries,
+                scope: plan.scope,
+                context: plan.context,
+                rules,
+                language: req.cfg.language,
+                notes: sub.notes,
+                callContext: await safeCallContext(req, sub.entries),
+            });
+            prompts.push(`===== [${i + 1}/${multi.plans.length}] ${plan.label} =====\n${prompt}`);
+        }
+        if (prompts.length === 0) {
+            return { prompt: '', collected, reason: '没有可审查的源码改动（只改了非源码文件或为空）' };
+        }
+        collected.notes.unshift(...multi.notes);
+        return { prompt: prompts.join('\n'), collected, reason: '' };
+    }
+    const collected = await collectFor(req);
     if (collected.entries.length === 0) {
         return { prompt: '', collected, reason: emptyReason(req.scope) };
     }
@@ -120,6 +162,15 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
     const { repo, scope, cfg } = req;
     const started = Date.now();
     const stateDir = path.join(await gitCommonDir(repo), 'ai-review');
+    // 同步/合并可能一次带入多个提交：按提交（或合并解冲突的一组文件）分别调用 AI，
+    // 每个提交各自享有 maxFiles/maxDiffKb 预算，全部结束后汇总成一份报告、一次弹窗
+    if ((scope === 'sync' && req.oldHead && req.newHead) || (scope === 'merge' && req.rev)) {
+        const multi = await buildMultiPlans(req, readReviewedCommits(stateDir));
+        if (multi) {
+            const head = req.rev || req.newHead || await gitHead(repo);
+            return runSectionedReview(req, stateDir, head, multi.plans, multi.notes, multi.emptyReasonText);
+        }
+    }
     // 本次审查对应的提交：commit/merge 用 rev，rebase/sync 用 newHead；只有
     // staged/working（改动还没提交）才取当前 HEAD。不能一律取当前 HEAD——
     // 连续提交时审查按队列串行，轮到排队项时 HEAD 已指向更新的提交，
@@ -134,8 +185,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
         ensureRulesFile(cfg.globalRulesFile);
     }
 
-    const reviewed = readReviewedCommits(stateDir);
-    const collected = await collectFor(req, reviewed);
+    const collected = await collectFor(req);
     const meta: ReportMeta = {
         repo: repoName,
         scope,
@@ -256,6 +306,355 @@ function finishEmpty(
     const reportPath = writeArtifacts(stateDir, record, report);
     const text = `[ai-review] ${detail}`;
     return { status: 'skipped', record, report, text, reportPath, blockingCount: 0, message: detail };
+}
+
+// ---------------------------------------------------------------------------
+// 多提交审查（同步/合并带入多个提交）：按提交分别调用 AI，结束后汇总一份报告
+// ---------------------------------------------------------------------------
+
+/** 多提交审查中的一节：一次独立的 AI 调用（单个提交，或合并解冲突的一组文件） */
+interface SectionPlan {
+    /** 具体提交（成功审完后记入已审）；非提交节为空 */
+    commit?: string;
+    /** 展示标签：短 sha + 标题（或「合并解冲突 …」） */
+    label: string;
+    /** 提示词里的范围（复用 buildPrompt 的默认说明） */
+    scope: ReviewScope;
+    /** 覆盖提示词默认范围说明（讲清"这是多个提交里的第几个"） */
+    context?: string;
+    /** 收集本节要审的改动 */
+    collect: () => Promise<CollectResult>;
+}
+
+interface MultiPlanSet {
+    plans: SectionPlan[];
+    notes: string[];
+    emptyReasonText: string;
+}
+
+/**
+ * 把同步/合并场景拆成「一节一个提交」的计划。
+ *
+ * 为什么拆：多个提交的 diff 拼在一次 AI 调用里会共用 maxFiles/maxDiffKb 预算，
+ * 一次同步带入的提交稍多就整体超限、后面的提交被预算挤掉；拆开后每个提交都有完整预算。
+ * 非 sync/merge 范围返回 undefined（走原来的单节流程）。
+ */
+async function buildMultiPlans(req: ReviewRequest, reviewed: Set<string>): Promise<MultiPlanSet | undefined> {
+    if (req.scope === 'sync') {
+        return buildSyncPlans(req, reviewed);
+    }
+    if (req.scope === 'merge' && req.rev) {
+        return buildMergePlans(req, reviewed);
+    }
+    return undefined;
+}
+
+/** 同步（快进/拉取）带入本分支的提交：未审过的每个提交一节 */
+async function buildSyncPlans(req: ReviewRequest, reviewed: Set<string>): Promise<MultiPlanSet> {
+    const { repo, cfg } = req;
+    const all = await listSyncCommits(repo, req.oldHead ?? '', req.newHead ?? '');
+    if (all.length === 0) {
+        return { plans: [], notes: [], emptyReasonText: emptyReason('sync') };
+    }
+    const pending = all.filter((sha) => !reviewed.has(sha));
+    if (pending.length === 0) {
+        // notes 留空：emptyReasonText 已经承载这条说明，两边都放会在 detail 里重复一遍
+        return { plans: [], notes: [], emptyReasonText: `带入本分支的 ${all.length} 个提交均已审查过，不再重复审查` };
+    }
+    const already = all.length - pending.length;
+    // rev-list 新的在前：预算优先给最新带入的提交；审查/报告按时间正序（先旧后新）更好读
+    const taken = pending.slice(0, Math.max(1, cfg.maxCommits)).reverse();
+    const total = taken.length;
+    const notes = [
+        `本次带入本分支的提交共 ${all.length} 个：按提交分别审查其中未审过的 ${total} 个`
+            + (already > 0 ? `（${already} 个此前已审查过）` : '')
+            + (pending.length > total
+                ? `；受单次上限 ${cfg.maxCommits} 限制，另有 ${pending.length - total} 个未审` : ''),
+    ];
+    const zh = cfg.language.startsWith('zh');
+    const plans: SectionPlan[] = [];
+    for (let i = 0; i < taken.length; i++) {
+        const sha = taken[i];
+        const label = await commitLabel(repo, sha);
+        plans.push({
+            commit: sha,
+            label,
+            scope: 'sync',
+            context: zh
+                ? `本次是同步审查：下面是本次合并/拉取带入本分支的 ${total} 个提交中的第 ${i + 1} 个`
+                    + `（${label}），按单个提交审查。`
+                : `Sync review: commit ${i + 1} of ${total} brought in by merge/pull (${label}); `
+                    + 'review this single commit only.',
+            collect: () => collectCommit(repo, sha, cfg),
+        });
+    }
+    return { plans, notes, emptyReasonText: emptyReason('sync') };
+}
+
+/** 合并提交：人工解冲突的文件一节 + 带入本分支的未审提交各一节 */
+async function buildMergePlans(req: ReviewRequest, reviewed: Set<string>): Promise<MultiPlanSet> {
+    const { repo, cfg } = req;
+    const rev = req.rev ?? '';
+    const parents = await gitParents(repo, rev);
+    const plans: SectionPlan[] = [];
+    const notes: string[] = [];
+    const zh = cfg.language.startsWith('zh');
+    const mergeLabel = await commitLabel(repo, rev);
+
+    // 1) 人工解冲突的文件（与每个父提交都不同）：本次新写的内容，单独一节审查
+    const resolved = await mergeResolvedFiles(repo, rev, parents);
+    if (resolved.length > 0) {
+        notes.push(`合并人工解冲突的文件 ${resolved.length} 个`);
+        plans.push({
+            label: `合并解冲突 ${mergeLabel}`,
+            scope: 'merge',
+            context: zh
+                ? '本次是合并提交审查：下面只包含人工解冲突时手写的内容'
+                    + '（与每个父提交都不同的文件）；本次合并带入的提交另行按提交分别审查。'
+                : 'Merge review: only the conflict-resolution edits (files that differ from every parent); '
+                    + 'commits brought in by this merge are reviewed separately.',
+            collect: () => collectDiff(repo, [parents[0], rev], resolved, cfg),
+        });
+    }
+
+    // 2) 带入本分支的提交（被合并分支有、第一父分支原先没有的）：未审过的按提交分别审查
+    const incoming = await mergeIncomingCommits(repo, rev, parents);
+    if (incoming.length > 0) {
+        const pending = incoming.filter((sha) => !reviewed.has(sha));
+        const already = incoming.length - pending.length;
+        if (pending.length === 0) {
+            notes.push(`本次合并带入 ${incoming.length} 个提交，均已审查过，不再重复审查`);
+        } else {
+            const taken = pending.slice(0, Math.max(1, cfg.maxCommits)).reverse();
+            const total = taken.length;
+            notes.push(`本次合并带入本分支 ${incoming.length} 个提交：按提交分别审查其中未审过的 ${total} 个`
+                + (already > 0 ? `（${already} 个此前已审过）` : '')
+                + (pending.length > total
+                    ? `；受单次上限 ${cfg.maxCommits} 限制，仍有 ${pending.length - total} 个未审` : ''));
+            for (let i = 0; i < taken.length; i++) {
+                const sha = taken[i];
+                const label = await commitLabel(repo, sha);
+                plans.push({
+                    commit: sha,
+                    label,
+                    scope: 'merge',
+                    context: zh
+                        ? `本次是合并审查：下面是本次合并带入本分支的 ${total} 个提交中的第 ${i + 1} 个`
+                            + `（${label}），按单个提交审查。`
+                        : `Merge review: commit ${i + 1} of ${total} brought in by this merge (${label}); `
+                            + 'review this single commit only.',
+                    collect: () => collectCommit(repo, sha, cfg),
+                });
+            }
+        }
+    }
+
+    return { plans, notes, emptyReasonText: emptyReason('merge') };
+}
+
+/**
+ * 多节审查执行：逐节独立收集 + 调 AI（任一节超时/失败不影响其余节），
+ * 全部结束后汇总计数/结论，写一份统一报告和一条状态记录（只弹一次窗）。
+ */
+async function runSectionedReview(
+    req: ReviewRequest,
+    stateDir: string,
+    head: string,
+    plans: SectionPlan[],
+    notes: string[],
+    emptyReasonText: string,
+): Promise<ReviewOutcome> {
+    const { repo, cfg, scope } = req;
+    const started = Date.now();
+    const repoName = path.basename(repo);
+    if (cfg.globalRulesFile) {
+        ensureRulesFile(cfg.globalRulesFile);
+    }
+
+    if (plans.length === 0) {
+        const meta: ReportMeta = {
+            repo: repoName, scope, head: head.slice(0, 8), files: 0, added: 0, deleted: 0,
+            backend: 'codebuddy', elapsed: (Date.now() - started) / 1000, notes,
+        };
+        const collected: CollectResult = { entries: [], skipped: [], notes, added: 0, deleted: 0 };
+        return finishEmpty(repo, scope, head.slice(0, 8), stateDir, meta, emptyReasonText, collected);
+    }
+
+    const backend = resolveBackend(cfg);
+    const rules = loadRules(repo, cfg.globalRulesFile);
+    const sections: CommitReviewSection[] = [];
+    const total = plans.length;
+
+    for (let i = 0; i < plans.length; i++) {
+        const plan = plans[i];
+        req.onProgress?.(i + 1, total, plan.label);
+        const sStarted = Date.now();
+        const collected = await plan.collect();
+        const section: CommitReviewSection = {
+            sha: plan.commit ?? '',
+            label: plan.label,
+            status: 'clean',
+            detail: '',
+            files: collected.entries.length,
+            added: collected.added,
+            deleted: collected.deleted,
+            elapsed: 0,
+            result: { summary: '', risk: '', findings: [] },
+            rawText: '',
+            notes: collected.notes,
+            entries: collected.entries,
+        };
+        const finish = (): void => {
+            section.elapsed = (Date.now() - sStarted) / 1000;
+            sections.push(section);
+        };
+        if (collected.entries.length === 0) {
+            section.status = 'skipped';
+            section.detail = emptyReason('commit');
+            finish();
+            continue;
+        }
+        const changedLines = collected.added + collected.deleted;
+        if (cfg.minLines > 0 && changedLines < cfg.minLines) {
+            section.status = 'skipped';
+            section.detail = `改动过小（${changedLines} 行 < 阈值 ${cfg.minLines} 行），跳过审查`;
+            finish();
+            continue;
+        }
+        if (!backend.available) {
+            section.status = 'error';
+            section.detail = backend.detail;
+            finish();
+            continue;
+        }
+        const prompt = buildPrompt({
+            entries: collected.entries,
+            scope: plan.scope,
+            context: plan.context,
+            rules,
+            language: cfg.language,
+            notes: collected.notes,
+            callContext: await safeCallContext(req, collected.entries),
+        });
+        try {
+            const call = await callCli(backend.cliPath, prompt, cfg);
+            const parsed = extractJson(call.stdout);
+            const result = parsed ? normalize(parsed) : { summary: '', risk: '', findings: [] };
+            section.result = result;
+            section.status = result.findings.length > 0 ? 'reviewed' : 'clean';
+            section.rawText = parsed ? '' : call.stdout;
+            if (!parsed) {
+                section.detail = '模型未返回可解析的 JSON（原始输出见报告）';
+            }
+            // 真正审完才记入"已审"（超时/失败的下次还会再审）
+            if (plan.commit) {
+                markReviewedCommits(stateDir, [plan.commit]);
+            }
+        } catch (e) {
+            const message = (e as Error).message;
+            section.status = message.includes('__TIMEOUT__') ? 'timeout' : 'error';
+            section.detail = message.replace('__TIMEOUT__ ', '');
+        }
+        finish();
+    }
+
+    // ---- 汇总：所有节结束之后只出一个结论、一份报告 ----
+    const finished = sections.filter((s) => s.status === 'reviewed' || s.status === 'clean');
+    const failed = sections.filter((s) => s.status === 'timeout' || s.status === 'error');
+    const skipped = sections.filter((s) => s.status === 'skipped');
+    const findings: Finding[] = sections.flatMap((s) => s.result.findings);
+    findings.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity]
+        || a.file.localeCompare(b.file));
+    const counts = countBySeverity(findings);
+
+    let risk: Severity | '' = '';
+    for (const section of finished) {
+        const r = section.result.risk.toLowerCase();
+        if (r === 'high' || r === 'medium' || r === 'low') {
+            if (!risk || SEVERITY_ORDER[r] > SEVERITY_ORDER[risk]) {
+                risk = r;
+            }
+        }
+    }
+
+    const isSync = scope === 'sync';
+    const noun = isSync ? '个提交' : '项';
+    const problemCount = finished.filter((s) => s.result.findings.length > 0).length;
+
+    let status: ReviewStatus;
+    if (findings.length > 0) {
+        status = 'reviewed';
+    } else if (failed.length > 0) {
+        status = failed.some((s) => s.status === 'error') ? 'error' : 'timeout';
+    } else if (finished.length === 0) {
+        status = 'skipped';
+    } else {
+        status = 'clean';
+    }
+
+    const detailParts: string[] = [];
+    if (failed.length > 0) {
+        detailParts.push(`${failed.length} 项未完成审查（`
+            + failed.map((s) => `${s.sha.slice(0, 8) || s.label} ${s.status === 'timeout' ? '调用超时' : '调用失败'}`)
+                .join('、')
+            + '）');
+    }
+    if (skipped.length > 0) {
+        const reasons = [...new Set(skipped.map((s) => s.detail).filter(Boolean))];
+        if (finished.length === 0 && failed.length === 0) {
+            detailParts.push(...(reasons.length > 0 ? reasons : [emptyReasonText]));
+        } else {
+            detailParts.push(`${skipped.length} 项跳过审查（${reasons.join('；') || '无可审查改动'}）`);
+        }
+    }
+    const detail = detailParts.join('；');
+
+    let summary = '';
+    if (findings.length > 0) {
+        summary = `共审查 ${total} ${noun}，发现 ${findings.length} 个问题（其中 ${problemCount} ${noun}有问题）`
+            + (failed.length > 0 ? `；${failed.length} 项未完成审查` : '');
+    } else if (failed.length > 0) {
+        summary = `共审查 ${total} ${noun}，其中 ${failed.length} 项未完成审查`;
+    } else if (status !== 'skipped') {
+        summary = `共审查 ${total} ${noun}，未发现问题`;
+    }
+
+    const meta: ReportMeta = {
+        repo: repoName,
+        scope,
+        head: head.slice(0, 8),
+        files: sections.reduce((sum, s) => sum + s.files, 0),
+        added: sections.reduce((sum, s) => sum + s.added, 0),
+        deleted: sections.reduce((sum, s) => sum + s.deleted, 0),
+        backend: backend.available ? `codebuddy(${path.basename(backend.cliPath)})` : 'none',
+        elapsed: (Date.now() - started) / 1000,
+        notes,
+    };
+    const report = renderCommitsMarkdown(sections, meta);
+    const text = renderCommitsText(sections, meta);
+    const label = sections.length === 1 ? sections[0].label : `${sections.length} ${noun}`;
+    const record = buildRecord({
+        repo: repoName, scope, head: head.slice(0, 8), status, detail, meta,
+        counts, risk, summary, label,
+    });
+    const reportPath = writeArtifacts(stateDir, record, report);
+
+    const countText = Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(' ');
+    let message: string;
+    if (findings.length > 0) {
+        message = `发现 ${findings.length} 个问题（${countText}），共审查 ${total} ${noun}`;
+    } else if (status === 'skipped') {
+        message = detail || emptyReasonText;
+    } else if (failed.length > 0) {
+        message = `${failed.length}/${total} ${isSync ? '个提交' : '项'}未完成审查，其余未发现问题`;
+    } else {
+        message = `未发现问题（共审查 ${total} ${noun}）`;
+    }
+
+    const blockingCount = findings
+        .filter((f) => SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[cfg.blockAt]).length;
+    const result: ReviewResult = { summary, risk, findings };
+    return { status, record, result, report, text, reportPath, blockingCount, message };
 }
 
 // ---------------------------------------------------------------------------

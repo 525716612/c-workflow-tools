@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { SEVERITY_ORDER, STATUS_TEXT } from './types';
-import type { DiffEntry, Finding, ReviewResult, ReviewStatusRecord, Severity } from './types';
+import type { DiffEntry, Finding, ReviewResult, ReviewStatus, ReviewStatusRecord, Severity } from './types';
 
 /**
  * 结果处理：解析模型输出 → 规范化 → 渲染报告 → 落盘状态/历史。
@@ -246,6 +246,207 @@ export function renderUnreviewedReport(
             lines.push(`- …… 其余 ${skipped.length - 50} 个略`);
         }
         lines.push('');
+    }
+    return lines.join('\n');
+}
+
+/** 多提交审查中的一节（同步/合并场景：每个提交（或合并解冲突的一组文件）一次独立 AI 调用） */
+export interface CommitReviewSection {
+    /** 提交 sha（合并解冲突节为空） */
+    sha: string;
+    /** 展示标签：短 sha + 标题，或「合并解冲突 …」 */
+    label: string;
+    status: ReviewStatus;
+    /** 未审查/未完成的原因或补充说明 */
+    detail: string;
+    files: number;
+    added: number;
+    deleted: number;
+    elapsed: number;
+    result: ReviewResult;
+    /** 模型原始输出（未解析出 JSON 时写入报告） */
+    rawText: string;
+    notes: string[];
+    /** 收集到的待审文件（未完成审查时列出范围） */
+    entries: DiffEntry[];
+}
+
+/** 某一节的状态说明（总览与分节标题共用） */
+function sectionStatusText(section: CommitReviewSection): string {
+    switch (section.status) {
+        case 'reviewed': {
+            const counts = countBySeverity(section.result.findings);
+            const text = Object.entries(counts).map(([k, v]) => `${k}:${v}`).join('，');
+            return `发现 ${section.result.findings.length} 个问题（${text}）`;
+        }
+        case 'clean':
+            return '未发现问题';
+        case 'skipped':
+            return `未审查（${section.detail || '无需审查'}）`;
+        case 'timeout':
+            return '未完成审查（AI 调用超时）';
+        default:
+            return '未完成审查（AI 调用失败）';
+    }
+}
+
+/** 分节里的问题清单（Markdown） */
+function sectionFindingsMarkdown(section: CommitReviewSection): string[] {
+    const lines: string[] = [];
+    const result = section.result;
+    if (result.summary) {
+        lines.push(`**结论**：${result.summary}`);
+        lines.push('');
+    }
+    if (result.risk) {
+        lines.push(`**风险**：${result.risk}`);
+        lines.push('');
+    }
+    const counts = countBySeverity(result.findings);
+    const countText = Object.entries(counts).map(([k, v]) => `${k}:${v}`).join('，');
+    if (result.findings.length === 0 && !section.rawText) {
+        lines.push('未发现问题。');
+        lines.push('');
+    }
+    if (countText) {
+        lines.push(`分级统计：${countText}`);
+        lines.push('');
+    }
+    for (const finding of result.findings) {
+        lines.push(`### [${finding.severity.toUpperCase()}] ${finding.file}`
+            + `${finding.line ? `:${finding.line}` : ''} — ${finding.title || '(无标题)'}`);
+        lines.push('');
+        if (finding.detail) {
+            lines.push(`**问题**：${finding.detail}`);
+            lines.push('');
+        }
+        if (finding.suggestion) {
+            lines.push(`**建议**：${finding.suggestion}`);
+            lines.push('');
+        }
+    }
+    if (section.rawText) {
+        lines.push('**模型未返回可解析的 JSON，原始输出如下**：');
+        lines.push('');
+        lines.push('```');
+        lines.push(section.rawText.trim());
+        lines.push('```');
+        lines.push('');
+    }
+    return lines;
+}
+
+/** 多提交汇总的 Markdown 报告（每节来自一次独立的 AI 调用） */
+export function renderCommitsMarkdown(sections: CommitReviewSection[], meta: ReportMeta): string {
+    const isSync = meta.scope === 'sync';
+    const noun = isSync ? '个提交' : '项';
+    const unit = isSync ? '提交' : '项';
+    const lines: string[] = [];
+    lines.push(`# AI 代码审查报告（${isSync ? '同步带入' : '合并'}：按${unit}分别审查，共 ${sections.length} ${noun}）`);
+    lines.push('');
+    lines.push(`- 仓库：\`${meta.repo}\``);
+    lines.push(`- 范围：${meta.scope}（共 ${sections.length} ${noun}，逐${unit}分别调用 AI 审查）`);
+    lines.push(`- 提交：\`${meta.head || '未知'}\``);
+    lines.push(`- 文件：${meta.files} 个，+${meta.added} -${meta.deleted} 行`);
+    lines.push(`- 后端：${meta.backend}，总耗时 ${meta.elapsed.toFixed(1)}s`);
+    lines.push(`- 时间：${new Date().toLocaleString()}`);
+    lines.push('');
+    if (meta.notes.length > 0) {
+        lines.push('## 收集说明');
+        lines.push('');
+        for (const note of meta.notes) {
+            lines.push(`- ${note}`);
+        }
+        lines.push('');
+    }
+    lines.push('## 审查总览');
+    lines.push('');
+    for (let i = 0; i < sections.length; i++) {
+        const s = sections[i];
+        lines.push(`${i + 1}. \`${s.label}\` — ${sectionStatusText(s)}`);
+    }
+    lines.push('');
+    for (let i = 0; i < sections.length; i++) {
+        const s = sections[i];
+        lines.push(`## ${i + 1}. \`${s.label}\``);
+        lines.push('');
+        lines.push(`- 状态：${sectionStatusText(s)}`);
+        lines.push(`- 文件：${s.files} 个，+${s.added} -${s.deleted} 行`);
+        lines.push(`- 耗时：${s.elapsed.toFixed(1)}s`);
+        lines.push('');
+        if (s.notes.length > 0) {
+            lines.push('收集说明：');
+            lines.push('');
+            for (const note of s.notes) {
+                lines.push(`- ${note}`);
+            }
+            lines.push('');
+        }
+        if (s.detail) {
+            lines.push(`> ${s.detail}`);
+            lines.push('');
+        }
+        if (s.status === 'reviewed' || s.status === 'clean') {
+            lines.push(...sectionFindingsMarkdown(s));
+        } else if (s.entries.length > 0) {
+            lines.push('本次待审查的文件（未被审查）：');
+            lines.push('');
+            for (const entry of s.entries) {
+                lines.push(`- \`${entry.path}\` +${entry.added} -${entry.deleted}`);
+            }
+            lines.push('');
+        }
+    }
+    return lines.join('\n');
+}
+
+/** 多提交汇总的终端风格纯文本报告 */
+export function renderCommitsText(sections: CommitReviewSection[], meta: ReportMeta): string {
+    const lines: string[] = [];
+    lines.push('='.repeat(72));
+    lines.push(' AI Code Review（按提交分别审查后汇总）');
+    lines.push(` repo: ${meta.repo}  |  scope: ${meta.scope}  |  sections: ${sections.length}`);
+    lines.push(` files: ${meta.files}  |  +${meta.added} -${meta.deleted}  |  `
+        + `backend: ${meta.backend}  |  ${meta.elapsed.toFixed(1)}s`);
+    lines.push('='.repeat(72));
+    for (let i = 0; i < sections.length; i++) {
+        const s = sections[i];
+        lines.push('');
+        lines.push(`--- [${i + 1}/${sections.length}] ${s.label} | ${sectionStatusText(s)} ---`);
+        if (s.detail) {
+            lines.push(`   说明: ${s.detail}`);
+        }
+        if (s.status === 'reviewed' || s.status === 'clean') {
+            if (s.result.summary) {
+                lines.push(`Summary: ${s.result.summary}`);
+            }
+            if (s.result.risk) {
+                lines.push(`Risk: ${s.result.risk}`);
+            }
+            const counts = countBySeverity(s.result.findings);
+            const countText = Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(', ');
+            lines.push(`Findings: ${countText || 'none'}`);
+            for (const finding of s.result.findings) {
+                lines.push(`[${finding.severity.toUpperCase()}] ${finding.file}`
+                    + `${finding.line ? `:${finding.line}` : ''}`
+                    + (finding.title ? `  ${finding.title}` : ''));
+                if (finding.detail) {
+                    lines.push(`   问题: ${finding.detail}`);
+                }
+                if (finding.suggestion) {
+                    lines.push(`   建议: ${finding.suggestion}`);
+                }
+            }
+            if (s.rawText) {
+                lines.push('模型未返回可解析的 JSON，原始输出如下：');
+                lines.push(s.rawText.trim() || '(空)');
+            }
+        } else if (s.entries.length > 0) {
+            lines.push('本次待审查的文件（未被审查）：');
+            for (const entry of s.entries) {
+                lines.push(`  - ${entry.path} +${entry.added} -${entry.deleted}`);
+            }
+        }
     }
     return lines.join('\n');
 }

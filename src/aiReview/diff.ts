@@ -231,65 +231,40 @@ export async function collectCommit(repo: string, rev: string, cfg: ReviewConfig
 }
 
 /**
- * 合并提交：人工解冲突的文件 + 本次带入本分支、本插件尚未审过的提交。
+ * 合并提交中人工解冲突的文件：与每个父提交都不同（干净合并时文件内容必然等于某一侧）。
  *
- * 解冲突文件的判据是「与每个父提交都不同」——干净合并时文件内容必然等于某一侧，
- * 只有人手动改过才会两边都不一样。
- *
- * 不能因"内容来自被合并分支"就认为它审过：审查只在本插件里发生，被合并的提交可能是
- * 别人推的、或在其它机器上产生的，本插件从未见过。因此这里把「本分支原先没有的提交」
- * 一并送审，并用 reviewed（本插件实际审过的提交记录）去重，避免重复审查。
+ * 仅这些文件是本次新写的内容；带入的提交由 mergeIncomingCommits 列出、按提交分别审查。
  */
-export async function collectMerge(
-    repo: string,
-    rev: string,
-    cfg: ReviewConfig,
-    reviewed: Set<string> = new Set()
-): Promise<CollectResult> {
-    const parents = await gitParents(repo, rev);
+export async function mergeResolvedFiles(repo: string, rev: string, parents: string[]): Promise<string[]> {
     if (parents.length < 2) {
-        return { entries: [], skipped: [], notes: [], added: 0, deleted: 0, commits: [] };
+        return [];
     }
-    const entries: DiffEntry[] = [];
-    const skipped: string[] = [];
-    const notes: string[] = [];
-    const commits: string[] = [];
-    let added = 0;
-    let deleted = 0;
-
-    // 1) 人工解冲突的文件（优先级最高：这些内容是本次新写的）
     const changedVs = async (parent: string): Promise<Set<string>> => {
         const raw = await runGitQuiet(['diff', '--no-renames', '--name-only', parent, rev], repo);
         return new Set(raw.split(/\r?\n/).filter((n) => n !== ''));
     };
     const vsFirst = await changedVs(parents[0]);
     const vsOthers = await Promise.all(parents.slice(1).map((p) => changedVs(p)));
-
     const resolved: string[] = [];
     for (const name of vsFirst) {
-        if (!isReviewable(name)) {
-            continue;
-        }
         // 与每个父提交都不同 ⇒ 这段内容是人写的
-        if (vsOthers.every((set) => set.has(name))) {
+        if (isReviewable(name) && vsOthers.every((set) => set.has(name))) {
             resolved.push(name);
         }
     }
-    if (resolved.length > 0) {
-        const sub = await collectDiff(repo, [parents[0], rev], resolved, cfg);
-        const label = await commitLabel(repo, rev);
-        for (const entry of sub.entries) {
-            entry.commit = `合并解冲突 ${label}`;
-        }
-        entries.push(...sub.entries);
-        skipped.push(...sub.skipped);
-        notes.push(...sub.notes);
-        added += sub.added;
-        deleted += sub.deleted;
-        notes.push(`合并人工解冲突的文件 ${resolved.length} 个`);
-    }
+    return resolved;
+}
 
-    // 2) 本次合并带入本分支的提交（被合并分支有、第一父分支原先没有的）
+/**
+ * 本次合并带入本分支的提交（被合并分支有、第一父分支原先没有的，新的在前）。
+ *
+ * 不能因"内容来自被合并分支"就认为它审过：审查只在本插件里发生，被合并的提交可能是
+ * 别人推的、或在其它机器上产生的。调用方用 reviewed（本插件实际审过的提交记录）去重。
+ */
+export async function mergeIncomingCommits(repo: string, rev: string, parents: string[]): Promise<string[]> {
+    if (parents.length < 2) {
+        return [];
+    }
     const incoming = new Set<string>();
     for (const parent of parents.slice(1)) {
         const raw = await runGitQuiet(['rev-list', parent, '--not', parents[0]], repo);
@@ -297,31 +272,7 @@ export async function collectMerge(
             incoming.add(sha);
         }
     }
-    if (incoming.size > 0) {
-        const pending = [...incoming].filter((sha) => !reviewed.has(sha));
-        const already = incoming.size - pending.length;
-        if (pending.length === 0) {
-            notes.push(`本次合并带入 ${incoming.size} 个提交，均已审查过，不再重复审查`);
-        } else {
-            // 新的在前：预算用在最新带入的代码上
-            const taken = pending.slice(0, cfg.maxCommits);
-            for (const sha of taken) {
-                const sub = await collectCommit(repo, sha, cfg);
-                entries.push(...sub.entries);
-                skipped.push(...sub.skipped);
-                notes.push(...sub.notes);
-                added += sub.added;
-                deleted += sub.deleted;
-                commits.push(sha);
-            }
-            notes.push(`本次合并带入本分支 ${incoming.size} 个提交，审查其中未审过的 ${taken.length} 个`
-                + (already > 0 ? `（${already} 个此前已审过）` : '')
-                + (pending.length > taken.length
-                    ? `；受单次上限 ${cfg.maxCommits} 限制，仍有 ${pending.length - taken.length} 个未审` : ''));
-        }
-    }
-
-    return { entries, skipped, notes, added, deleted, commits };
+    return [...incoming];
 }
 
 /**
@@ -391,47 +342,10 @@ export async function collectRebase(
 }
 
 /**
- * 同步（事后判定）：合并/拉取带入本分支的提交。
- * 传入的是「本分支原先没有的提交」，因此只需审它们的 patch；已审过的（reviewed）跳过。
+ * 同步（事后判定）：列出本次合并/拉取带入本分支的提交（新的在前）。
+ * 已审过的（reviewed）由调用方过滤；逐个提交的审查由引擎按提交分别执行。
  */
-export async function collectSync(
-    repo: string,
-    oldHead: string,
-    newHead: string,
-    cfg: ReviewConfig,
-    reviewed: Set<string> = new Set()
-): Promise<CollectResult> {
+export async function listSyncCommits(repo: string, oldHead: string, newHead: string): Promise<string[]> {
     const raw = await runGitQuiet(['rev-list', newHead, '--not', oldHead], repo);
-    const all = raw.split(/\r?\n/).filter(Boolean);
-    if (all.length === 0) {
-        return { entries: [], skipped: [], notes: [], added: 0, deleted: 0, commits: [] };
-    }
-
-    const entries: DiffEntry[] = [];
-    const skipped: string[] = [];
-    const notes: string[] = [];
-    const commits: string[] = [];
-    let added = 0;
-    let deleted = 0;
-    const pending = all.filter((sha) => !reviewed.has(sha));
-    // 新的在前：预算用在最新带入的代码上
-    for (const rev of pending.slice(0, cfg.maxCommits)) {
-        const sub = await collectCommit(repo, rev, cfg);
-        entries.push(...sub.entries);
-        skipped.push(...sub.skipped);
-        notes.push(...sub.notes);
-        added += sub.added;
-        deleted += sub.deleted;
-        commits.push(rev);
-    }
-    if (all.length > cfg.maxCommits) {
-        notes.push(`带入本分支的提交共 ${all.length} 个，只审查最新的 ${cfg.maxCommits} 个`);
-    }
-    if (pending.length === 0) {
-        notes.push(`带入本分支的 ${all.length} 个提交均已审查过，不再重复审查`);
-    } else if (entries.length > 0) {
-        notes.push(`本次带入本分支的提交共 ${commits.length} 个`
-            + (all.length - pending.length > 0 ? `（${all.length - pending.length} 个此前已审过）` : ''));
-    }
-    return { entries, skipped, notes, added, deleted, commits };
+    return raw.split(/\r?\n/).filter(Boolean);
 }
