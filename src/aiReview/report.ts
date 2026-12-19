@@ -483,34 +483,85 @@ export function reviewedCommitsFile(stateDir: string): string {
     return path.join(stateDir, 'reviewed-commits.log');
 }
 
-/** 读取本插件已审查过的提交 sha */
-export function readReviewedCommits(stateDir: string): Set<string> {
+/**
+ * 已审查提交记录：sha → 内容签名。
+ * 内容签名用于识别「变基/复制后 sha 变了、但内容没变」的提交（如分支 rebase 后再合并回 main）。
+ * 旧版记录只有 sha 没有签名，读入时 sigs 里没有对应项。
+ */
+export interface ReviewedStore {
+    /** 已记录的提交 sha */
+    shas: Set<string>;
+    /** sha → 内容签名（没有签名的旧记录不在 Map 里） */
+    sigs: Map<string, string>;
+    /** 内容签名集合（查重用，随 sigs 同步维护） */
+    sigSet: Set<string>;
+    /** 本次查重已尝试补算签名的旧记录（避免重复计算/超出总量上限） */
+    legacyTried: Set<string>;
+}
+
+/** 读取已审提交记录（兼容旧版只有 sha 的行） */
+export function readReviewedStore(stateDir: string): ReviewedStore {
+    const store: ReviewedStore = {
+        shas: new Set(), sigs: new Map(), sigSet: new Set(), legacyTried: new Set(),
+    };
     try {
         const raw = fs.readFileSync(reviewedCommitsFile(stateDir), 'utf8');
-        return new Set(raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+        for (const line of raw.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) {
+                continue;
+            }
+            const tab = trimmed.indexOf('\t');
+            const sha = tab > 0 ? trimmed.slice(0, tab).trim() : trimmed;
+            const sig = tab > 0 ? trimmed.slice(tab + 1).trim() : '';
+            if (!sha) {
+                continue;
+            }
+            store.shas.add(sha);
+            if (sig) {
+                store.sigs.set(sha, sig);
+                store.sigSet.add(sig);
+            }
+        }
     } catch {
-        return new Set();
+        // 文件不存在：视为空记录
     }
+    return store;
+}
+
+/** 读取本插件已审查过的提交 sha */
+export function readReviewedCommits(stateDir: string): Set<string> {
+    return readReviewedStore(stateDir).shas;
 }
 
 /**
  * 记录本次已审查的提交（追加 + 去重 + 保留最近若干条）。
+ * 每条可带内容签名（contentSignature 的哈希），后续合并/同步时按内容识别变基后的同一提交。
  * 写失败不影响审查结论，只是下次可能重复审一次。
  */
-export function markReviewedCommits(stateDir: string, shas: string[]): void {
-    const valid = shas.filter((sha) => Boolean(sha));
+export function markReviewedCommits(stateDir: string, records: Array<{ sha: string; sig?: string }>): void {
+    const valid = records.filter((r) => Boolean(r && r.sha));
     if (valid.length === 0) {
         return;
     }
     try {
         fs.mkdirSync(stateDir, { recursive: true });
-        const known = readReviewedCommits(stateDir);
-        for (const sha of valid) {
-            known.add(sha);
+        const store = readReviewedStore(stateDir);
+        const order = [...store.shas]; // 保持原有顺序（旧→新），新条目追加在尾部
+        for (const { sha, sig } of valid) {
+            if (!store.shas.has(sha)) {
+                store.shas.add(sha);
+                order.push(sha);
+            }
+            if (sig) {
+                store.sigs.set(sha, sig);
+            }
         }
-        const all = [...known];
-        const kept = all.length > MAX_REVIEWED_COMMITS ? all.slice(all.length - MAX_REVIEWED_COMMITS) : all;
-        fs.writeFileSync(reviewedCommitsFile(stateDir), kept.join('\n') + '\n', 'utf8');
+        const kept = order.length > MAX_REVIEWED_COMMITS
+            ? order.slice(order.length - MAX_REVIEWED_COMMITS)
+            : order;
+        const lines = kept.map((sha) => (store.sigs.has(sha) ? `${sha}\t${store.sigs.get(sha)}` : sha));
+        fs.writeFileSync(reviewedCommitsFile(stateDir), lines.join('\n') + '\n', 'utf8');
     } catch {
         // 记录不了就下次重新审，不影响本次结论
     }

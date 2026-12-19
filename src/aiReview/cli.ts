@@ -16,7 +16,7 @@
 import * as path from 'path';
 import { runReview, preparePrompt, classifyHeadChange, lastAction } from './engine';
 import { gitCommonDir } from './gitRun';
-import { readReviewedCommits } from './report';
+import { readReviewedStore } from './report';
 import { defaultConfig } from './types';
 import type { ReviewConfig, ReviewScope } from './types';
 
@@ -104,7 +104,7 @@ async function main(): Promise<number> {
         const stateDir = path.join(await gitCommonDir(args.repo), 'ai-review');
         const prepared = await preparePrompt({
             repo: args.repo, scope, rev, oldHead: args.oldHead, newHead: args.newHead, cfg: args.cfg,
-        }, readReviewedCommits(stateDir));
+        }, readReviewedStore(stateDir));
         if (!prepared.prompt) {
             console.log(`[ai-review] 无需审查：${prepared.reason}`);
             return 0;

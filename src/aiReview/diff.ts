@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import {
     runGit, runGitQuiet, gitHead, gitParents, commitLabel, subjectMap, subjectOf, rebaseReplayed,
 } from './gitRun';
@@ -400,6 +401,61 @@ export async function commitPatch(repo: string, rev: string): Promise<string> {
     return runGitQuiet(['diff', '--no-renames', '--unified=3', ...(await commitDiffArgs(repo, rev))], repo);
 }
 
+/**
+ * 提交内容签名（文件路径 + 增删行，忽略行号/索引/上下文行）。
+ * 变基、cherry-pick、复制提交后 sha 会变，但内容签名不变——用于判断某个提交内容是否早已审过。
+ * 没有任何增删行（二进制/仅权限/空文件）时返回空串：这类提交没有可比较的内容，只能按 sha 查重。
+ */
+export function contentSignature(patch: string): string {
+    const parts: string[] = [];
+    let file = '';
+    let inHunk = false;
+    for (const raw of patch.split(/\r?\n/)) {
+        if (raw.startsWith('diff --git ')) {
+            inHunk = false;
+            file = '';
+            continue;
+        }
+        if (raw.startsWith('@@')) {
+            inHunk = true;
+            continue;
+        }
+        if (!inHunk) {
+            if (raw.startsWith('--- ')) {
+                const p = raw.slice(4).replace(/\t.*$/, '');
+                if (p !== '/dev/null') {
+                    file = p.replace(/^a\//, '');
+                }
+            } else if (raw.startsWith('+++ ')) {
+                const p = raw.slice(4).replace(/\t.*$/, '');
+                if (p !== '/dev/null') {
+                    file = p.replace(/^b\//, '');
+                }
+            }
+            continue;
+        }
+        if (raw.startsWith('+') || raw.startsWith('-')) {
+            parts.push(`${file}\t${raw}`);
+        }
+    }
+    if (parts.length === 0) {
+        return '';
+    }
+    return crypto.createHash('sha1').update(parts.join('\n')).digest('hex');
+}
+
+/** 单个提交的内容签名哈希（提交自身 diff 的增删行，与父提交/基线无关） */
+export async function commitContentSig(repo: string, rev: string): Promise<string> {
+    if (!rev) {
+        return '';
+    }
+    const patch = await commitPatch(repo, rev);
+    if (!patch.trim()) {
+        return '';
+    }
+    return contentSignature(patch);
+}
+
 /** 审查单个提交（自带来源标注） */
 export async function collectCommit(repo: string, rev: string, cfg: ReviewConfig): Promise<CollectResult> {
     const result = await collectDiff(repo, await commitDiffArgs(repo, rev), undefined, cfg);
@@ -465,12 +521,17 @@ export async function mergeIncomingCommits(repo: string, rev: string, parents: s
  *      reflog 不可用时退化为「新出现的提交里、提交信息在旧提交中存在同名者」。
  *   2. 候选与原始提交按「增删行签名」比对：一致 = 原样重放（原提交时已审过）→ 跳过；
  *      不一致或找不到原提交 = 解冲突时人工改写过 → 审查。
+ *
+ * 原样重放的提交若其原提交确实在本插件的已审记录里（reviewedShas），把新 sha 记入已审
+ *（重放后 sha 变了），避免后续合并/同步时按新 sha 又审一遍；原提交本插件没审过的
+ *（例如别人推的提交）不记入，交由后续合并/同步正常审查。
  */
 export async function collectRebase(
     repo: string,
     oldHead: string,
     newHead: string,
-    cfg: ReviewConfig
+    cfg: ReviewConfig,
+    reviewedShas?: Set<string>
 ): Promise<CollectResult> {
     const newCommits = (await runGitQuiet(['rev-list', newHead, '--not', oldHead], repo))
         .split(/\r?\n/).filter(Boolean);
@@ -487,6 +548,7 @@ export async function collectRebase(
     const entries: DiffEntry[] = [];
     const skipped: string[] = [];
     const notes: string[] = [];
+    const commits: string[] = [];
     let added = 0;
     let deleted = 0;
     let rewritten = 0;
@@ -499,9 +561,16 @@ export async function collectRebase(
         }
         if (original
             && patchSignature(await commitPatch(repo, original)) === patchSignature(await commitPatch(repo, rev))) {
-            continue; // 原样重放，原提交时已审过
+            // 原样重放：原提交确实审过时，重放后 sha 变了——把新 sha 记入已审，
+            // 否则后续合并/同步拉取时会按新 sha 认定“未审”而再审一遍；
+            // 原提交本插件没审过（别人推的/插件外产生的）则不记，留给后续合并/同步正常审
+            if (reviewedShas?.has(original)) {
+                commits.push(rev);
+            }
+            continue;
         }
         rewritten += 1;
+        commits.push(rev);
         const sub = await collectCommit(repo, rev, cfg);
         if (sub.entries.length === 0) {
             continue;
@@ -519,7 +588,7 @@ export async function collectRebase(
         notes.push(`变基中有 ${rewritten} 个提交内容被改写，只审查这些提交`
             + (picks.length > 0 ? '' : '（reflog 不可用，按提交信息配对近似判定）'));
     }
-    return { entries, skipped, notes, added, deleted };
+    return { entries, skipped, notes, added, deleted, commits };
 }
 
 /**

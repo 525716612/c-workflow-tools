@@ -1,15 +1,18 @@
 import * as path from 'path';
-import { collectStaged, collectWorking, collectCommit, collectRebase, collectDiff, mergeResolvedFiles, mergeIncomingCommits, listSyncCommits } from './diff';
+import {
+    collectStaged, collectWorking, collectCommit, collectRebase, collectDiff, mergeResolvedFiles,
+    mergeIncomingCommits, listSyncCommits, commitContentSig,
+} from './diff';
 import { loadRules, ensureRulesFile } from './rules';
 import { buildPrompt } from './prompt';
 import { resolveBackend, callCli } from './backend';
 import { buildCallContext } from './callContext';
 import {
     extractJson, normalize, countBySeverity, renderText, renderMarkdown, renderUnreviewedReport,
-    writeArtifacts, buildRecord, readReviewedCommits, markReviewedCommits,
+    writeArtifacts, buildRecord, readReviewedStore, markReviewedCommits,
     renderCommitsMarkdown, renderCommitsText,
 } from './report';
-import type { ReportMeta, CommitReviewSection } from './report';
+import type { ReportMeta, CommitReviewSection, ReviewedStore } from './report';
 import { gitCommonDir, gitHead, gitParents, gitLastAction, isAncestor, commitLabel, runGitQuiet } from './gitRun';
 import { SEVERITY_ORDER } from './types';
 import type { CollectResult, DiffEntry, Finding, ReviewConfig, ReviewOutcome, ReviewResult, ReviewScope, ReviewStatus, Severity } from './types';
@@ -39,7 +42,7 @@ export interface ReviewRequest {
  * 按范围收集待审查内容（单节场景：staged/working/commit/rebase）。
  * 同步/合并会把多个提交拆成多节（见 buildMultiPlans），不走这里。
  */
-async function collectFor(req: ReviewRequest): Promise<CollectResult> {
+async function collectFor(req: ReviewRequest, reviewedShas?: Set<string>): Promise<CollectResult> {
     const { repo, cfg, scope } = req;
     if (scope === 'staged') {
         return collectStaged(repo, cfg);
@@ -51,7 +54,9 @@ async function collectFor(req: ReviewRequest): Promise<CollectResult> {
         return req.rev ? collectCommit(repo, req.rev, cfg) : emptyCollect();
     }
     if (scope === 'rebase') {
-        return req.oldHead && req.newHead ? collectRebase(repo, req.oldHead, req.newHead, cfg) : emptyCollect();
+        return req.oldHead && req.newHead
+            ? collectRebase(repo, req.oldHead, req.newHead, cfg, reviewedShas)
+            : emptyCollect();
     }
     return emptyCollect();
 }
@@ -90,6 +95,86 @@ async function safeCallContext(req: ReviewRequest, entries: DiffEntry[]): Promis
     }
 }
 
+/** 旧版已审记录没有内容签名：查重时按最近优先补算，最多补算这么多个（避免历史很长时慢） */
+const MAX_LEGACY_SIG_SCAN = 300;
+
+/**
+ * 判断一个提交是否已经审查过：
+ *   1. sha 直接命中已审记录；
+ *   2. sha 没命中（变基/复制后 sha 变了）但内容签名与已审提交相同（如分支 rebase 后再合并回 main）。
+ * 内容命中时顺带把新 sha 写入已审记录，后续合并/同步不再重复计算。
+ */
+async function matchReviewedCommit(
+    repo: string,
+    stateDir: string,
+    reviewed: ReviewedStore,
+    sha: string,
+    persist: boolean
+): Promise<boolean> {
+    if (reviewed.shas.has(sha)) {
+        return true;
+    }
+    const sig = await commitContentSig(repo, sha);
+    if (!sig) {
+        return false;
+    }
+    if (reviewed.sigSet.has(sig)) {
+        reviewed.shas.add(sha);
+        reviewed.sigs.set(sha, sig);
+        if (persist) {
+            markReviewedCommits(stateDir, [{ sha, sig }]);
+        }
+        return true;
+    }
+    // 旧记录（只有 sha 无签名）：按最近优先补算签名，本次审查内总计最多补算 MAX_LEGACY_SIG_SCAN 条
+    if (reviewed.legacyTried.size >= MAX_LEGACY_SIG_SCAN) {
+        return false;
+    }
+    const legacy = [...reviewed.shas]
+        .filter((old) => !reviewed.sigs.has(old) && !reviewed.legacyTried.has(old))
+        .reverse()
+        .slice(0, MAX_LEGACY_SIG_SCAN - reviewed.legacyTried.size);
+    const upgraded: Array<{ sha: string; sig: string }> = [];
+    for (const old of legacy) {
+        reviewed.legacyTried.add(old);
+        const oldSig = await commitContentSig(repo, old);
+        if (!oldSig) {
+            continue;
+        }
+        upgraded.push({ sha: old, sig: oldSig });
+        reviewed.sigs.set(old, oldSig);
+        reviewed.sigSet.add(oldSig);
+        if (oldSig === sig) {
+            if (persist) {
+                markReviewedCommits(stateDir, upgraded);
+            }
+            reviewed.shas.add(sha);
+            reviewed.sigs.set(sha, sig);
+            if (persist) {
+                markReviewedCommits(stateDir, [{ sha, sig }]);
+            }
+            return true;
+        }
+    }
+    if (persist && upgraded.length > 0) {
+        markReviewedCommits(stateDir, upgraded);
+    }
+    return false;
+}
+
+/** 记录已审提交（附内容签名，供后续合并/同步按内容识别变基后的同一提交） */
+async function markReviewedWithSigs(repo: string, stateDir: string, shas: string[]): Promise<void> {
+    const records: Array<{ sha: string; sig?: string }> = [];
+    for (const sha of shas) {
+        if (!sha) {
+            continue;
+        }
+        const sig = await commitContentSig(repo, sha);
+        records.push(sig ? { sha, sig } : { sha });
+    }
+    markReviewedCommits(stateDir, records);
+}
+
 /**
  * 只做「收集 + 组提示词」，不调用 AI（dry-run / 排障用）。
  * 返回的 reason 非空表示没什么可审的。
@@ -97,9 +182,11 @@ async function safeCallContext(req: ReviewRequest, entries: DiffEntry[]): Promis
  */
 export async function preparePrompt(
     req: ReviewRequest,
-    reviewed: Set<string> = new Set()
+    reviewed?: ReviewedStore
 ): Promise<{ prompt: string; collected: CollectResult; reason: string }> {
-    const multi = await buildMultiPlans(req, reviewed);
+    const stateDir = path.join(await gitCommonDir(req.repo), 'ai-review');
+    const store = reviewed ?? readReviewedStore(stateDir);
+    const multi = await buildMultiPlans(req, store, stateDir, false);
     if (multi) {
         if (multi.plans.length === 0) {
             const collected: CollectResult = {
@@ -141,7 +228,7 @@ export async function preparePrompt(
         collected.notes.unshift(...multi.notes);
         return { prompt: prompts.join('\n'), collected, reason: '' };
     }
-    const collected = await collectFor(req);
+    const collected = await collectFor(req, store.shas);
     if (collected.entries.length === 0) {
         return { prompt: '', collected, reason: emptyReason(req.scope) };
     }
@@ -162,10 +249,11 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
     const { repo, scope, cfg } = req;
     const started = Date.now();
     const stateDir = path.join(await gitCommonDir(repo), 'ai-review');
+    const reviewed = readReviewedStore(stateDir);
     // 同步/合并可能一次带入多个提交：按提交（或合并解冲突的一组文件）分别调用 AI，
     // 每个提交各自享有 maxFiles/maxDiffKb 预算，全部结束后汇总成一份报告、一次弹窗
     if ((scope === 'sync' && req.oldHead && req.newHead) || (scope === 'merge' && req.rev)) {
-        const multi = await buildMultiPlans(req, readReviewedCommits(stateDir));
+        const multi = await buildMultiPlans(req, reviewed, stateDir, true);
         if (multi) {
             const head = req.rev || req.newHead || await gitHead(repo);
             return runSectionedReview(req, stateDir, head, multi.plans, multi.notes, multi.emptyReasonText);
@@ -185,7 +273,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
         ensureRulesFile(cfg.globalRulesFile);
     }
 
-    const collected = await collectFor(req);
+    const collected = await collectFor(req, reviewed.shas);
     const meta: ReportMeta = {
         repo: repoName,
         scope,
@@ -197,6 +285,12 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
         elapsed: 0,
         notes: collected.notes,
     };
+
+    // 快进合并（ff merge）单个已审提交也会被归类为 commit：已审过的提交不再重复审查
+    if (scope === 'commit' && req.rev && reviewed.shas.has(req.rev)) {
+        meta.elapsed = (Date.now() - started) / 1000;
+        return finishEmpty(repo, scope, head, stateDir, meta, '该提交此前已审查过，不再重复审查', collected);
+    }
 
     // 没有可审内容：不调 AI（干净合并/干净变基都走这里）
     if (collected.entries.length === 0) {
@@ -274,7 +368,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
     const reportPath = writeArtifacts(stateDir, record, report);
     // 真正审完（不论有没有问题）才记入"已审"，超时/失败的下次还会再审
     if (collected.commits && collected.commits.length > 0) {
-        markReviewedCommits(stateDir, collected.commits);
+        await markReviewedWithSigs(repo, stateDir, collected.commits);
     }
 
     const blockingCount = result.findings
@@ -288,7 +382,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewOutcome> {
 }
 
 /** 无需审查/无法审查时统一收尾（仍写状态，避免"看起来审过"） */
-function finishEmpty(
+async function finishEmpty(
     repo: string,
     scope: ReviewScope,
     head: string,
@@ -296,7 +390,11 @@ function finishEmpty(
     meta: ReportMeta,
     reason: string,
     collected: CollectResult
-): ReviewOutcome {
+): Promise<ReviewOutcome> {
+    // 变基原样重放等「无需再审但确实是已审过的提交」：把新 sha 记入已审，防止后续合并/同步再审
+    if (collected.commits && collected.commits.length > 0) {
+        await markReviewedWithSigs(repo, stateDir, collected.commits);
+    }
     // 跳过原因带上收集说明：例如「只有未跟踪新文件」时，提示"如需审查请先 git add"要能被看到
     const detail = [reason, ...collected.notes].filter(Boolean).join('；');
     const record = buildRecord({
@@ -339,24 +437,39 @@ interface MultiPlanSet {
  * 一次同步带入的提交稍多就整体超限、后面的提交被预算挤掉；拆开后每个提交都有完整预算。
  * 非 sync/merge 范围返回 undefined（走原来的单节流程）。
  */
-async function buildMultiPlans(req: ReviewRequest, reviewed: Set<string>): Promise<MultiPlanSet | undefined> {
+async function buildMultiPlans(
+    req: ReviewRequest,
+    reviewed: ReviewedStore,
+    stateDir: string,
+    persist: boolean
+): Promise<MultiPlanSet | undefined> {
     if (req.scope === 'sync') {
-        return buildSyncPlans(req, reviewed);
+        return buildSyncPlans(req, reviewed, stateDir, persist);
     }
     if (req.scope === 'merge' && req.rev) {
-        return buildMergePlans(req, reviewed);
+        return buildMergePlans(req, reviewed, stateDir, persist);
     }
     return undefined;
 }
 
-/** 同步（快进/拉取）带入本分支的提交：未审过的每个提交一节 */
-async function buildSyncPlans(req: ReviewRequest, reviewed: Set<string>): Promise<MultiPlanSet> {
+/** 同步（快进/拉取）带入本分支的提交：未审过的每个提交一节（含按内容识别变基后的同一提交） */
+async function buildSyncPlans(
+    req: ReviewRequest,
+    reviewed: ReviewedStore,
+    stateDir: string,
+    persist: boolean
+): Promise<MultiPlanSet> {
     const { repo, cfg } = req;
     const all = await listSyncCommits(repo, req.oldHead ?? '', req.newHead ?? '');
     if (all.length === 0) {
         return { plans: [], notes: [], emptyReasonText: emptyReason('sync') };
     }
-    const pending = all.filter((sha) => !reviewed.has(sha));
+    const pending: string[] = [];
+    for (const sha of all) {
+        if (!(await matchReviewedCommit(repo, stateDir, reviewed, sha, persist))) {
+            pending.push(sha);
+        }
+    }
     if (pending.length === 0) {
         // notes 留空：emptyReasonText 已经承载这条说明，两边都放会在 detail 里重复一遍
         return { plans: [], notes: [], emptyReasonText: `带入本分支的 ${all.length} 个提交均已审查过，不再重复审查` };
@@ -392,7 +505,12 @@ async function buildSyncPlans(req: ReviewRequest, reviewed: Set<string>): Promis
 }
 
 /** 合并提交：人工解冲突的文件一节 + 带入本分支的未审提交各一节 */
-async function buildMergePlans(req: ReviewRequest, reviewed: Set<string>): Promise<MultiPlanSet> {
+async function buildMergePlans(
+    req: ReviewRequest,
+    reviewed: ReviewedStore,
+    stateDir: string,
+    persist: boolean
+): Promise<MultiPlanSet> {
     const { repo, cfg } = req;
     const rev = req.rev ?? '';
     const parents = await gitParents(repo, rev);
@@ -420,7 +538,12 @@ async function buildMergePlans(req: ReviewRequest, reviewed: Set<string>): Promi
     // 2) 带入本分支的提交（被合并分支有、第一父分支原先没有的）：未审过的按提交分别审查
     const incoming = await mergeIncomingCommits(repo, rev, parents);
     if (incoming.length > 0) {
-        const pending = incoming.filter((sha) => !reviewed.has(sha));
+        const pending: string[] = [];
+        for (const sha of incoming) {
+            if (!(await matchReviewedCommit(repo, stateDir, reviewed, sha, persist))) {
+                pending.push(sha);
+            }
+        }
         const already = incoming.length - pending.length;
         if (pending.length === 0) {
             notes.push(`本次合并带入 ${incoming.length} 个提交，均已审查过，不再重复审查`);
@@ -548,7 +671,7 @@ async function runSectionedReview(
             }
             // 真正审完才记入"已审"（超时/失败的下次还会再审）
             if (plan.commit) {
-                markReviewedCommits(stateDir, [plan.commit]);
+                await markReviewedWithSigs(repo, stateDir, [plan.commit]);
             }
         } catch (e) {
             const message = (e as Error).message;

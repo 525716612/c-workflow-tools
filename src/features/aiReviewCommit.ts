@@ -3,8 +3,10 @@ import * as path from 'path';
 import { evaluateGate } from './aiReviewSetup';
 import { runReview } from '../aiReview/engine';
 import { runGit } from '../aiReview/gitRun';
+import { commitContentSig } from '../aiReview/diff';
+import { markReviewedCommits } from '../aiReview/report';
 import {
-    showOutcomeNotification, markHeadReviewed, currentHead, hasStagedChanges,
+    showOutcomeNotification, markHeadReviewed, currentHead, hasStagedChanges, stateDirOf,
 } from './aiReviewWatch';
 import { getGitWorkingDir } from '../utils/git';
 import { log, logError } from '../outputChannel';
@@ -90,15 +92,28 @@ export async function reviewAndCommit(context: vscode.ExtensionContext): Promise
         return;
     }
 
+    // 已审记录的状态目录在提交前取好：即使取失败也只影响记录，不能把已成功的提交误报为失败
+    const stateDir = await stateDirOf(repo).catch(() => '');
     try {
         await runGit(['commit', '-m', message.trim()], repo, 120000);
-        const head = await currentHead(repo);
-        markHeadReviewed(repo, head); // 这次提交已经审过，避免事后监听再审一遍
-        log(`已提交 ${head.slice(0, 8)}：${message.trim()}`);
-        vscode.window.showInformationMessage(`已提交 ${head.slice(0, 8)}（审查：${outcome.message}）`);
     } catch (e) {
         const text = (e as Error).message;
         logError(`提交失败：${text}`);
         vscode.window.showErrorMessage(`提交失败：${text}`);
+        return;
     }
+    const head = await currentHead(repo);
+    markHeadReviewed(repo, head); // 这次提交已经审过，避免事后监听再审一遍
+    // 真正审完（reviewed/clean）才写入已审记录（带内容签名）：以后分支合并回 main / 同步时
+    // 按内容识别不再重复审；跳过/超时/失败的审查本就没审到内容，不记录，留给后续正常审
+    if (stateDir && (outcome.status === 'reviewed' || outcome.status === 'clean')) {
+        try {
+            const sig = await commitContentSig(repo, head);
+            markReviewedCommits(stateDir, [sig ? { sha: head, sig } : { sha: head }]);
+        } catch {
+            // 记录失败不影响提交结果
+        }
+    }
+    log(`已提交 ${head.slice(0, 8)}：${message.trim()}`);
+    vscode.window.showInformationMessage(`已提交 ${head.slice(0, 8)}（审查：${outcome.message}）`);
 }
