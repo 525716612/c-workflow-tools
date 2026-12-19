@@ -64,6 +64,140 @@ function sumInt(values: string[]): number {
 }
 
 /**
+ * 改名/复制识别：改名按新路径审、复制按源文件取差异（只传真正变化的部分）。
+ * 不加这些选项时，git 把新路径当全新文件、diff 是整文件全文——
+ * 复制已有工程配置头只改几行也会被当成几千行新代码送审。
+ */
+const DIFF_DETECT = ['-M', '-C', '--find-copies-harder'];
+
+/** 剩余预算低于该值时不再塞半截 diff，直接跳过 */
+const MIN_BUDGET_SLICE = 2 * 1024;
+
+/** 待审文件（改名/复制带源路径） */
+interface ChangedFile {
+    /** 目标路径（改名/复制后的新路径） */
+    path: string;
+    /** 改名/复制时的源路径 */
+    oldPath?: string;
+}
+
+/** 解析 `git diff --name-status -z`：普通条目 `M\0path\0`，改名/复制 `R100\0old\0new\0` */
+function parseNameStatusZ(raw: string): ChangedFile[] {
+    const tokens = raw.split('\0');
+    const files: ChangedFile[] = [];
+    for (let i = 0; i < tokens.length;) {
+        const status = tokens[i];
+        if (!status) {
+            i += 1;
+            continue;
+        }
+        const kind = status[0];
+        if (kind === 'R' || kind === 'C') {
+            const oldPath = tokens[i + 1];
+            const path = tokens[i + 2];
+            i += 3;
+            if (oldPath && path) {
+                files.push({ path, oldPath });
+            }
+            continue;
+        }
+        const path = tokens[i + 1];
+        i += 2;
+        if (path) {
+            files.push({ path });
+        }
+    }
+    return files;
+}
+
+/** 解析 `git diff --numstat -z` 并按目标路径索引：改名/复制形如 `a\td\t\0旧路径\0新路径\0` */
+function parseNumstatZ(raw: string): Map<string, [string, string]> {
+    const stats = new Map<string, [string, string]>();
+    const tokens = raw.split('\0');
+    for (let i = 0; i < tokens.length; i += 1) {
+        const token = tokens[i] ?? '';
+        if (!token.includes('\t')) {
+            continue;
+        }
+        const parts = token.split('\t');
+        if (parts.length < 3) {
+            continue;
+        }
+        if (parts[2] === '') {
+            const newPath = tokens[i + 2];
+            i += 2;
+            if (newPath) {
+                stats.set(newPath, [parts[0], parts[1]]);
+            }
+            continue;
+        }
+        stats.set(parts.slice(2).join('\t'), [parts[0], parts[1]]);
+    }
+    return stats;
+}
+
+/** 一个 diff 块的目标路径（改名/复制块看 copy to/rename to，普通块看 +++ 行） */
+function patchBlockTarget(block: string): string | undefined {
+    for (const raw of block.split('\n').slice(0, 15)) {
+        const line = raw.replace(/\r$/, '');
+        const moved = /^(?:copy|rename) to (.+)$/.exec(line);
+        if (moved) {
+            return moved[1];
+        }
+        const plus = /^\+\+\+ b\/(.+?)(?:\t.*)?$/.exec(line);
+        if (plus) {
+            return plus[1];
+        }
+    }
+    return undefined;
+}
+
+/**
+ * 只保留目标路径对应的 diff 块。
+ * 改名/复制时把源路径一起传给 git 当候选，源文件自身若也有改动，输出里会多出源文件的块，
+ * 这里过滤掉，避免把源文件的改动重复算进目标文件。
+ */
+function pickPatchBlock(patch: string, target: string): string {
+    if (!patch.startsWith('diff --git ')) {
+        return patch;
+    }
+    const blocks = patch.split(/^(?=diff --git )/m).filter((block) => block !== '');
+    if (blocks.length <= 1) {
+        return patch;
+    }
+    return blocks.find((block) => patchBlockTarget(block) === target) ?? patch;
+}
+
+/** 按 UTF-8 字节数截断 patch（保留完整行）；一行都放不下返回空串 */
+function clipPatchByBytes(patch: string, maxBytes: number): string {
+    const kept: string[] = [];
+    let used = 0;
+    for (const line of patch.split(/\r?\n/)) {
+        const size = Buffer.byteLength(line, 'utf8') + 1;
+        if (used + size > maxBytes) {
+            break;
+        }
+        kept.push(line);
+        used += size;
+    }
+    return kept.join('\n');
+}
+
+/** 进入预算分配阶段的文件 */
+interface PreparedFile {
+    file: ChangedFile;
+    added: string;
+    deleted: string;
+    patch: string;
+    /** 行数超过 maxFileLines 被截断 */
+    linesTruncated: boolean;
+    /** 超出剩余预算被截断 */
+    budgetClipped: boolean;
+    /** 截断后的 patch 字节数 */
+    size: number;
+}
+
+/**
  * 收集一个 diff 范围内值得审查的文件。
  *
  * @param repo    仓库根目录
@@ -78,86 +212,133 @@ export async function collectDiff(
     cfg: ReviewConfig
 ): Promise<CollectResult> {
     const tail = pathspec && pathspec.length > 0 ? ['--', ...pathspec] : [];
-    const namesRaw = await runGit(
-        ['diff', ...diffArgs, '--no-renames', '--diff-filter=ACMR', '--name-only', '-z', ...tail],
+    const statusRaw = await runGit(
+        ['diff', ...diffArgs, ...DIFF_DETECT, '--diff-filter=ACMR', '--name-status', '-z', ...tail],
         repo
     );
-    const names = namesRaw.split('\0').filter((n) => n !== '');
+    const changed = parseNameStatusZ(statusRaw);
 
-    const stats = new Map<string, [string, string]>();
-    const numstat = await runGitQuiet(['diff', ...diffArgs, '--no-renames', '--numstat', ...tail], repo);
-    for (const line of numstat.split(/\r?\n/)) {
-        const parts = line.split('\t');
-        if (parts.length >= 3) {
-            stats.set(parts.slice(2).join('\t'), [parts[0], parts[1]]);
+    const numstat = await runGitQuiet(
+        ['diff', ...diffArgs, ...DIFF_DETECT, '--numstat', '-z', ...tail],
+        repo
+    );
+    const stats = parseNumstatZ(numstat);
+
+    const reviewable: ChangedFile[] = [];
+    const skipped: string[] = [];
+    for (const file of changed) {
+        if (isReviewable(file.path)) {
+            reviewable.push(file);
+        } else {
+            skipped.push(file.path);
         }
     }
 
-    const reviewable: string[] = [];
-    const skipped: string[] = [];
-    for (const name of names) {
-        (isReviewable(name) ? reviewable : skipped).push(name);
-    }
-
-    // 改动大的优先：剩余预算花在最相关的文件上
-    const changedLines = (name: string): number => {
-        const [added, deleted] = stats.get(name) ?? ['0', '0'];
+    // 改动大的优先选出进入审查的文件（受 maxFiles 限制时保留最相关的）
+    const changedLines = (file: ChangedFile): number => {
+        const [added, deleted] = stats.get(file.path) ?? ['0', '0'];
         return sumInt([added, deleted]);
     };
     reviewable.sort((a, b) => changedLines(b) - changedLines(a));
 
-    let budget = cfg.maxDiffKb * 1024;
-    const entries: DiffEntry[] = [];
     const notes: string[] = [];
-    let totalAdded = 0;
-    let totalDeleted = 0;
-
-    for (const name of reviewable) {
-        if (entries.length >= cfg.maxFiles) {
-            notes.push(`超出单次审查文件上限（${cfg.maxFiles}），跳过 ${reviewable.length - entries.length} 个文件`);
+    const selected: PreparedFile[] = [];
+    for (let i = 0; i < reviewable.length; i += 1) {
+        const file = reviewable[i];
+        const [added, deleted] = stats.get(file.path) ?? ['0', '0'];
+        if (added === '-' || deleted === '-') {
+            skipped.push(file.path); // 二进制
+            continue;
+        }
+        if (selected.length >= cfg.maxFiles) {
+            let rest = 0;
+            for (let j = i; j < reviewable.length; j += 1) {
+                const [a, d] = stats.get(reviewable[j].path) ?? ['0', '0'];
+                if (a !== '-' && d !== '-') {
+                    rest += 1;
+                }
+            }
+            notes.push(`超出单次审查文件上限（${cfg.maxFiles}），跳过 ${rest} 个文件`);
             break;
         }
-        const [added, deleted] = stats.get(name) ?? ['0', '0'];
-        totalAdded += sumInt([added]);
-        totalDeleted += sumInt([deleted]);
-        if (added === '-' || deleted === '-') {
-            skipped.push(name); // 二进制
-            continue;
-        }
 
+        // 改名/复制需把源路径一起传作候选，git 才会只输出相对源文件的变化行
+        const paths = file.oldPath ? [file.oldPath, file.path] : [file.path];
         let patch = await runGitQuiet(
-            ['diff', ...diffArgs, '--no-renames', '--unified=5', '--', name],
+            ['diff', ...diffArgs, ...DIFF_DETECT, '--unified=5', '--', ...paths],
             repo
         );
-        if (patch.trim() === '' || patch.includes('GIT binary patch')) {
-            skipped.push(name);
+        if (file.oldPath) {
+            patch = pickPatchBlock(patch, file.path);
+        }
+        // 二进制标记必须是独立成行（行首），否则改到含该字面量的源码时会被误判为二进制
+        if (patch.trim() === '' || /^GIT binary patch$/m.test(patch)) {
+            skipped.push(file.path);
             continue;
         }
 
-        let truncated = false;
+        let linesTruncated = false;
         const lines = patch.split(/\r?\n/);
         if (lines.length > cfg.maxFileLines) {
             patch = lines.slice(0, cfg.maxFileLines).join('\n');
-            truncated = true;
+            linesTruncated = true;
         }
+        selected.push({
+            file, added, deleted, patch, linesTruncated,
+            budgetClipped: false,
+            size: Buffer.byteLength(patch, 'utf8'),
+        });
+    }
 
-        const size = Buffer.byteLength(patch, 'utf8');
-        if (size > budget) {
-            notes.push(`diff 体积超出上限（${cfg.maxDiffKb}KB），跳过 ${name}`);
+    // 预算分配按体积从小到大：小 diff 先完整纳入，避免单个超大的新文件/副本头文件
+    // 把预算吃光、导致后面只改几行的文件全被跳过；大文件在剩余预算内按字节截断。
+    let budget = cfg.maxDiffKb * 1024;
+    const included = new Set<PreparedFile>();
+    for (const item of [...selected].sort((a, b) => a.size - b.size)) {
+        if (item.size <= budget) {
+            budget -= item.size;
+            included.add(item);
             continue;
         }
-        budget -= size;
+        if (budget < MIN_BUDGET_SLICE) {
+            notes.push(`剩余 diff 预算不足（上限 ${cfg.maxDiffKb}KB），跳过 ${item.file.path}`);
+            continue;
+        }
+        const clipped = clipPatchByBytes(item.patch, budget);
+        if (!clipped) {
+            notes.push(`剩余 diff 预算不足（上限 ${cfg.maxDiffKb}KB），跳过 ${item.file.path}`);
+            continue;
+        }
+        item.patch = clipped;
+        item.budgetClipped = true;
+        item.size = Buffer.byteLength(clipped, 'utf8');
+        budget = Math.max(0, budget - item.size);
+        included.add(item);
+    }
 
-        if (truncated) {
+    const entries: DiffEntry[] = [];
+    let totalAdded = 0;
+    let totalDeleted = 0;
+    for (const item of selected) {
+        if (!included.has(item)) {
+            continue;
+        }
+        let patch = item.patch;
+        if (item.linesTruncated) {
             patch += `\n[... 该文件 diff 过长已截断，仅显示前 ${cfg.maxFileLines} 行 ...]`;
         }
+        if (item.budgetClipped) {
+            patch += '\n[... 该文件 diff 超出剩余预算已截断 ...]';
+        }
         entries.push({
-            path: name,
-            added: sumInt([added]),
-            deleted: sumInt([deleted]),
+            path: item.file.path,
+            added: sumInt([item.added]),
+            deleted: sumInt([item.deleted]),
             patch,
-            truncated,
+            truncated: item.linesTruncated || item.budgetClipped,
         });
+        totalAdded += sumInt([item.added]);
+        totalDeleted += sumInt([item.deleted]);
     }
 
     return { entries, skipped, notes, added: totalAdded, deleted: totalDeleted };
