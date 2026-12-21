@@ -3,7 +3,7 @@
   "displayName": "C Workflow Tools",
   "description": "（个人自用）C/C++ 工程与 Git 工作流定制工具：C 宏块快捷选中、全局符号搜索、Git 任意两节点 difftool 对比、打包两节点间差异文件（修改前/修改后）.",
   "publisher": "cxy",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -77,7 +77,7 @@
       },
       {
         "command": "c-workflow-tools.aiReviewWorking",
-        "title": "C Workflow: AI 审查未提交改动（工作区 vs HEAD）",
+        "title": "C Workflow: AI 审查未提交改动（暂存区优先，空则询问审工作区）",
         "category": "C Workflow"
       },
       {
@@ -134,7 +134,7 @@
         "toolReferenceName": "reviewUncommittedChanges",
         "canBeReferencedInPrompt": true,
         "icon": "$(git-compare)",
-        "modelDescription": "用本机 codebuddy AI 审查当前 git 仓库工作区中尚未提交的改动（相对 HEAD，含已暂存与未暂存），返回问题清单（级别、文件:行号、问题、建议）。当用户要求审查、检查、review 刚改完还没提交的代码时调用它。",
+        "modelDescription": "用本机 codebuddy AI 审查当前 git 仓库未提交的改动：暂存区有内容时只审暂存区（git diff --cached），暂存区为空时审工作区全部未提交改动（git diff HEAD），不会把暂存区与未暂存改动混在一起审。返回问题清单（级别、文件:行号、问题、建议）。当用户要求审查、检查、review 刚改完还没提交的代码时调用它。",
         "userDescription": "用 AI（codebuddy）审查当前未提交的改动并给出问题清单。",
         "inputSchema": {
           "type": "object",

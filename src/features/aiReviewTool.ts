@@ -3,6 +3,7 @@ import * as path from 'path';
 import { evaluateGate } from './aiReviewSetup';
 import { runReview } from '../aiReview/engine';
 import { resolveReviewRepo } from './aiReviewWorking';
+import { hasStagedChanges } from './aiReviewWatch';
 import type { ReviewOutcome } from '../aiReview/types';
 import { log, logError } from '../outputChannel';
 
@@ -15,10 +16,10 @@ interface ReviewToolInput {
 }
 
 /** 把审查结果压成给模型看的文本（状态 + 结论 + 问题清单） */
-function summarize(outcome: ReviewOutcome): string {
+function summarize(outcome: ReviewOutcome, scopeText: string): string {
     const r = outcome.record;
     const head = [
-        `AI 代码审查（工作区未提交改动，git diff HEAD）：${r.status_text}`,
+        `AI 代码审查（${scopeText}）：${r.status_text}`,
         `文件=${r.files} +${r.added} -${r.deleted} 风险=${r.risk || 'n/a'}`,
         r.summary ? `结论：${r.summary}` : '',
         r.detail ? `说明：${r.detail}` : '',
@@ -65,11 +66,16 @@ export function registerAiReviewTool(context: vscode.ExtensionContext): void {
                             new vscode.LanguageModelTextPart('没有找到 git 仓库，无法审查未提交改动。'),
                         ]);
                     }
-                    log(`AI 审查工具调用：${path.basename(repo)}（scope=working）`);
-                    const outcome = await runReview({ repo, scope: 'working', cfg: gate.cfg });
+                    // 主动触发规则同命令：暂存区有内容只审暂存区；暂存区为空才审工作区全部改动
+                    const scope = (await hasStagedChanges(repo)) ? 'staged' : 'working';
+                    const scopeText = scope === 'staged'
+                        ? '暂存区改动，git diff --cached'
+                        : '工作区全部未提交改动，git diff HEAD（暂存区为空）';
+                    log(`AI 审查工具调用：${path.basename(repo)}（scope=${scope}）`);
+                    const outcome = await runReview({ repo, scope, cfg: gate.cfg });
                     log(`AI 审查工具调用：${outcome.record.status_text}（${outcome.message}）`);
                     return new vscode.LanguageModelToolResult([
-                        new vscode.LanguageModelTextPart(summarize(outcome)),
+                        new vscode.LanguageModelTextPart(summarize(outcome, scopeText)),
                     ]);
                 } catch (e) {
                     const message = (e as Error).message;

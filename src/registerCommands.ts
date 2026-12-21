@@ -45,7 +45,7 @@ export function registerCommands(context: vscode.ExtensionContext): void {
             reviewAndCommit(context);
         }),
 
-        // 审查未提交改动：工作区相对 HEAD 的改动（已暂存+未暂存），不提交，只出报告
+        // 审查未提交改动：暂存区有内容只审暂存区，暂存区为空则询问是否审工作区全部改动，不提交，只出报告
         vscode.commands.registerCommand(AI_REVIEW_WORKING_COMMAND, () => {
             reviewWorkingTree(context);
         }),

@@ -2,6 +2,12 @@
 
 All notable changes to the "c-workflow-tools" extension will be documented in this file.
 
+## [0.1.22] - 2026-12-21
+
+### Changed
+
+- 改进：**主动触发 AI 审查改为暂存区优先，不再默认把暂存区与未暂存改动混在一起审**。命令「AI 审查未提交改动」：暂存区有内容时只审暂存区（`git diff --cached`）；暂存区为空时弹窗询问「是否审查全部未提交改动（工作区）」，确认后才审工作区全部改动（`git diff HEAD`），取消则直接返回。Copilot 工具 `reviewUncommitted` 同步采用同一规则（暂存区有内容只审暂存区，空则审工作区），返回结果注明本次实际审查范围；命令标题与工具说明同步更新
+
 ## [0.1.21] - 2026-12-19
 
 ### Fixed
